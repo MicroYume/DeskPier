@@ -120,10 +120,10 @@ def root_path(value):
 
 
 @contextmanager
-def handle(path, *, read=False, optional=False, ancestor=False):
-    # OPEN_REPARSE_POINT and BACKUP_SEMANTICS. Never request a write or delete share.
+def handle(path, *, read=False, optional=False, ancestor=False, live=False):
+    # OPEN_REPARSE_POINT and BACKUP_SEMANTICS. Live log inspection shares existing writers. Never share deletion.
     try:
-        h = win.CreateFile(str(path), 0x80000000 if read else 0x80, 1, None, 3, 0x02200000, None)
+        h = win.CreateFile(str(path), 0x80000000 if read else 0x80, 3 if live else 1, None, 3, 0x02200000, None)
     except pywintypes.error as exc:
         if optional and exc.winerror == 2:
             yield None
@@ -157,6 +157,8 @@ def load_text(item, limit=LIMIT):
         return raw.decode("utf-8")
     except UnicodeError:
         raise UserError("只支持 UTF-8 文本。") from None
+
+
 def descriptor_identity(file):
     info = win.GetFileInformationByHandle(msvcrt.get_osfhandle(file.fileno()))
     return f"{info[4]}-{info[8]}-{info[9]}"

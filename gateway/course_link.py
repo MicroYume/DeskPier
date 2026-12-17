@@ -92,7 +92,7 @@ class CourseLink(TemporaryLink):
 
 
 class WorkspaceLink(TemporaryLink):
-    """The approved tools are fixed at issuance. Never include test execution."""
+    """Tool set fixed at issuance. Only a separately approved background test may run."""
 
     DEFAULT_MINUTES = 15
     MAX_MINUTES = 30 * 24 * 60
@@ -101,22 +101,31 @@ class WorkspaceLink(TemporaryLink):
         "list_directory", "read_text", "search_text", "stat_path",
         "write_text", "edit_text", "draft_status", "draft_batch",
         "make_directory", "copy_file", "move_file", "trash_file", "request_status",
+        "find_files", "read_log", "task_checkpoint", "request_tool_check", "request_test_job", "request_image",
+        "request_screenshot", "request_shell",
     )
-    HYBRID_REQUESTS = frozenset(("make_directory", "copy_file", "move_file", "trash_file"))
+    HYBRID_REQUESTS = frozenset((
+        "make_directory", "copy_file", "move_file", "trash_file", "request_tool_check", "request_test_job", "request_image",
+        "request_screenshot", "request_shell",
+    ))
 
-    def __init__(self, key, tools, mode="standard", advanced=False):
+    def __init__(self, key, tools, mode="standard", advanced=False, *, continuous=False):
         super().__init__(key)
         if mode not in ("standard", "draft", "hybrid"):
             raise UserError("工作区临时地址模式无效。")
         if type(advanced) is not bool or (advanced and mode != "draft"):
             raise UserError("批量草稿参数无效。")
+        if type(continuous) is not bool:
+            raise UserError("连续调用选项无效。")
+        self.continuous = continuous
         self.mode = mode
         self.advanced = advanced
         self.revision = 0
         self.draft = None
+        self.log_folder = None
         self.tools = tuple(tools)
         if not self.tools or "request_tests" in self.tools:
-            raise UserError("工作区临时地址需要可用工具，且不能运行测试。")
+            raise UserError("工作区临时地址需要可用工具，且不能包含旧版 request_tests。")
         if self.advanced and self.tools != self.ADVANCED_TOOLS:
             raise UserError("批量草稿需要三项文本权限及固定的两个高级工具。")
         if self.mode != "hybrid" and not self.advanced and set(self.tools).intersection(self.ADVANCED_TOOLS[3:]):
@@ -157,7 +166,9 @@ class WorkspaceLink(TemporaryLink):
             **super().info(),
             "max_minutes": self.MAX_MINUTES,
             "mode": self.mode,
+            "log_folder": self.log_folder.path if self.log_folder else None,
             "advanced": self.advanced,
+            "continuous": self.continuous,
             "revision": self.revision,
             "tools": list(self.tools),
             "changed_files": len(self.draft._entries) if self.mode in ("draft", "hybrid") and self.draft else 0,

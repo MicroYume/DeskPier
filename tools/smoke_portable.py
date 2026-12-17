@@ -89,7 +89,8 @@ async def check(first):
                     (root/'tests/test_smoke.py').write_text("import unittest, pathlib\nclass A(unittest.TestCase):\n def test_run(self): pathlib.Path('ran').touch()\n")
                     sid = (await api('add-folder', path=tmp))['id']
                     assert (await api('probe',sid))['count'] == 4
-                    await api('tools',sid,allowed=['write_text','request_tests','read_text'])
+                    await api('tools',sid,allowed=['write_text','request_tests','read_text','request_test_job',
+                                                   'find_files','read_log','task_checkpoint','request_tool_check'])
                     key = (await api('key',sid))['value']
                     async with (
                         httpx.AsyncClient(headers={'Authorization':'Bearer '+key},trust_env=False) as http,
@@ -108,6 +109,33 @@ async def check(first):
                         assert (root/'便携.txt').read_text('utf8')=='修改完成'
                         assert (await approve('request_tests',{}))['exit_code']==0
                         assert (root/'ran').exists()
+                        (root/'app.log').write_bytes(b'line\n' * 150000 + b'ERROR demo\n')
+                        async def call(name, **args):
+                            value = await client.call_tool(name,args)
+                            assert not value.isError, value
+                            return json.loads(value.content[0].text)
+                        log = (await call('find_files',kind='log'))['items'][0]['path']
+                        assert log == 'app.log'
+                        assert (await call('read_log',path=log,lines=1))['lines'] == ['ERROR demo']
+                        assert (await call('task_checkpoint',note='demo',expected_revision=0))['revision'] == 1
+                        assert (await call('task_checkpoint'))['note'] == 'demo'
+                        from unittest.mock import patch
+                        with patch.dict('os.environ', {'PATH': ''}):
+                            check = await approve('request_tool_check',{})
+                        assert len(check['tools']) == 6 and not any(check['tools'].values())
+                        (root/'demo_component.py').write_text('TIMEOUT = 30\n','utf8')
+                        (root/'tests/test_component.py').write_text(
+                            'import unittest, demo_component\nclass Check(unittest.TestCase):\n'
+                            ' def test_import(self): self.assertEqual(demo_component.TIMEOUT, 30)\n','utf8')
+                        request = (await call('request_test_job'))['request_id']
+                        confirm = (await api('review',sid,request_id=request))['confirm']
+                        assert (await api('approve',sid,request_id=request,confirm=confirm))['status']=='running'
+                        for _ in range(100):
+                            outcome = await call('request_status',request_id=request)
+                            if outcome['status'] != 'running': break
+                            await asyncio.sleep(.05)
+                        assert outcome == {'status':'completed','exit_code':0}, outcome
+                        print('OK embedded diagnostics, checkpoint, fixed PowerShell and background job',flush=True)
                     await api('restart',sid)
                     workspace = hub.backends[sid].workspace
                     entry = workspace.info()['history'][0]['id']

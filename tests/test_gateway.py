@@ -232,12 +232,12 @@ url = "https://example.test/DO_NOT_SHARE"
         for private in [self.key, self.hub.admin_token, "PRIVATE_QUESTION", self.local + RESOURCE]:
             self.assertNotIn(private, state)
 
-    async def test_preview_branding_and_local_icon(self):
-        self.assertEqual(SERVER_VERSION, "1.7.0-preview.2")
+    async def test_release_branding_and_local_icon(self):
+        self.assertEqual(SERVER_VERSION, "1.7.0")
         self.assertEqual((await self.api("state"))["version"], SERVER_VERSION)
         index = await self.client.get(self.panel + "/")
         self.assertEqual(index.status_code, 200)
-        self.assertIn("<title>DeskPier Preview · 本机控制台</title>", index.text)
+        self.assertIn("<title>DeskPier · 本机控制台</title>", index.text)
         self.assertIn('<img class="mark" alt="" src="/gateway.ico">', index.text)
         self.assertIn('<link rel="icon" href="/gateway.ico" type="image/x-icon" />', index.text)
         self.assertNotIn(">Gemini MCP Gateway<", index.text)
@@ -255,7 +255,8 @@ url = "https://example.test/DO_NOT_SHARE"
             self.assertEqual(response.status_code, 404)
 
         tray = (ROOT / "gateway" / "tray.py").read_text("utf-8")
-        self.assertIn('"DeskPier Preview"', tray)
+        self.assertIn('"DeskPier"', tray)
+        self.assertNotIn('DeskPier Preview', tray)
         self.assertIn('"GeminiMCPGatewayTray"', tray)
 
     async def test_panel_isolation_and_import(self):
@@ -552,10 +553,10 @@ url = "https://example.test/DO_NOT_SHARE"
                 page = await browser.new_page(viewport={"width": 375, "height": 800})
                 page.set_default_timeout(8500)
                 await page.goto(self.panel + "/#" + ticket)
-                await expect(page).to_have_title("DeskPier Preview · 本机控制台")
+                await expect(page).to_have_title("DeskPier · 本机控制台")
                 await expect(page.locator(".brand")).to_contain_text("DeskPier")
-                await expect(page.locator("#release")).to_have_text("1.7.0 Preview 2")
-                await expect(page.locator("#version")).to_have_text("v1.7.0-preview.2")
+                await expect(page.locator("#release")).to_have_text("1.7.0")
+                await expect(page.locator("#version")).to_have_text("v1.7.0")
                 await expect(page.locator(".brand img.mark")).to_have_attribute("src", "/gateway.ico")
                 wizard = page.locator(".first-run")
                 await expect(wizard).to_be_visible()

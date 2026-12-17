@@ -29,6 +29,15 @@ def archive_name(kind):
 SOURCES = (
     "gateway/__init__.py",
     "gateway/workspace/__init__.py",
+    "gateway/workspace/agent.py",
+    "gateway/workspace/discovery.py",
+    "gateway/workspace/inspection.py",
+    "gateway/workspace/testjob.py",
+    "gateway/workspace/terminal.py",
+    "gateway/workspace/command_log.py",
+    "gateway/workspace/image.py",
+    "gateway/workspace/running.py",
+    "gateway/workspace/toolcheck.py",
     "gateway/workspace/desktop.py",
     "gateway/workspace/draft.py",
     "gateway/workspace/history.py",
@@ -49,6 +58,7 @@ SOURCES = (
     "gateway/static/index.html",
     "gateway/static/style.css",
     "gateway/static/app.js",
+    "gateway/static/capture.js",
     "servers.example.json",
 )
 COMMANDS = {

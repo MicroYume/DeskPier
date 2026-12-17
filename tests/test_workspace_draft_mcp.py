@@ -25,8 +25,7 @@ def temporary(case):
     return Path(folder.name)
 
 
-@unittest.skipUnless(sys.platform == "win32", "Windows workspace")
-class DraftMcpTests(unittest.IsolatedAsyncioTestCase):
+class WorkspaceRpc:
     async def asyncSetUp(self):
         self.root = temporary(self)
         self.original = b"hello\r\n"
@@ -123,6 +122,529 @@ class DraftMcpTests(unittest.IsolatedAsyncioTestCase):
                 **extra,
             )
         return issued, url, actual
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows workspace")
+class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
+    async def test_log_to_real_project_fix_and_test_then_undo(self):
+        (self.root / 'tests').mkdir()
+        (self.root / 'pyproject.toml').touch()
+        (self.root / 'service.log').write_bytes(b'init\n' * 260000 + b'ERROR timeout=0 handler.py\n')
+        (self.root / 'handler.py').write_bytes(b'timeout = 0\n')
+        (self.root / 'tests' / 'test_timeout.py').write_bytes(
+            b'import unittest, handler\nclass Timeout(unittest.TestCase):\n'
+            b' def test_timeout(self): self.assertEqual(handler.timeout, 30)\n')
+        tools = [n for n in self.backend.tools if n != 'request_tests']
+        issued, url, _ = await self.issue(mode='hybrid', tools=tools)
+        self.assertEqual(len(await self.list_at(url)), 21)
+        self.assertEqual((await self.call_at(url, 'find_files', kind='project'))['items'][0]['project_root'], '.')
+        path = (await self.call_at(url, 'find_files', kind='log'))['items'][0]['path']
+        report = await self.call_at(url, 'read_log', path=path, query='ERROR')
+        target = report['lines'][report['match_index']].split()[-1]
+        old = (await self.call_at(url, 'read_text', path=target))['text'].strip()
+        change = await self.call_at(url, 'edit_text', path=target, find=old,
+                                    replacement='timeout = 30', expected_revision=0)
+        self.assertEqual(change['status'], 'drafted')
+
+        async def run_tests():
+            key, confirm = await self.job_request(url)
+            await self.api('approve', request_id=key, confirm=confirm)
+            return (await self.job_result(url, key))['exit_code']
+
+        self.assertEqual(await run_tests(), 1, 'unapplied draft must not affect the real tests')
+        await self.call_at(url, 'task_checkpoint', note='待批准', expected_revision=0)
+        preview = await self.api('draft-preview', nonce=issued['nonce'])
+        applied = await self.api('draft-apply', nonce=issued['nonce'], confirm=preview['confirm'])
+        self.assertEqual(await run_tests(), 0, 'tests must import the module in project root')
+        self.assertEqual((await self.call_at(url, 'task_checkpoint'))['test_job']['exit_code'], 0)
+        history = await self.api('history-preview', request_id=applied['request_id'])
+        await self.api('undo', request_id=applied['request_id'], confirm=history['confirm'])
+        self.assertEqual((self.root / target).read_bytes(), b'timeout = 0\n')
+        self.assertEqual(await run_tests(), 1)
+
+    async def test_diagnostic_chain_and_checkpoint_survive_client_change_only(self):
+        folder = self.root / 'AstrBot'
+        folder.mkdir()
+        (folder / 'pyproject.toml').touch()
+        (folder / 'handler.py').write_bytes(b'timeout = 0\n')
+        (folder / 'main.log').write_bytes(b'info\n' * 300000 + b'ERROR handler.py:1\nZero timeout\n')
+        tools = ['read_text', 'edit_text', 'write_text', 'find_files', 'read_log', 'task_checkpoint']
+        self.assertEqual(len(self.backend.allowed()), 4)
+        issued, url, _ = await self.issue(mode='hybrid', tools=tools)
+        listing = {t['name']: t for t in await self.list_at(url)}
+        self.assertEqual(set(listing), set(tools) | {'draft_batch', 'draft_status'})
+        self.assertTrue(listing['read_log']['annotations']['readOnlyHint'])
+        self.assertFalse(listing['task_checkpoint']['annotations']['readOnlyHint'])
+        project = await self.call_at(url, 'find_files', kind='project', query='astrbot')
+        base = project['items'][0]['project_root']
+        self.assertEqual(base, 'AstrBot')
+        logs = await self.call_at(url, 'find_files', kind='log', path=base, limit=1)
+        log = logs['items'][0]['path']
+        error = await self.call_at(url, 'read_log', path=log, query='error', context=1)
+        self.assertEqual(error['lines'], ['info', 'ERROR handler.py:1', 'Zero timeout'])
+        code = base + '/' + error['lines'][1].split(' ')[1].split(':')[0]
+        proposed = await self.call_at(url, 'edit_text', path=code, find='timeout = 0',
+                                      replacement='timeout = 30', expected_revision=0)
+        self.assertEqual(proposed['status'], 'drafted')
+        note = '已定位 handler.py 超时。下一步核实草稿与测试。'
+        saved = await self.call_at(url, 'task_checkpoint', note=note, expected_revision=0)
+        self.assertEqual(saved['revision'], 1)
+        self.assertNotIn(note, str(await self.api('state')) + self.store.path.read_text('utf8'))
+        await self.client.aclose()
+        self.client = httpx.AsyncClient(timeout=40, trust_env=False)
+        self.assertEqual((await self.call_at(url, 'task_checkpoint'))['note'], note)
+        self.assertEqual((await self.call_at(url, 'draft_status'))['revision'], 1)
+        self.assertEqual((await self.call_at(url, 'read_text', path=code))['text'], 'timeout = 30\n')
+        self.assertEqual((self.root / code).read_text('utf8'), 'timeout = 0\n')
+        local = await self.rpc('tools/call', {'name': 'task_checkpoint', 'arguments': {}}, local=True)
+        self.assertIsNone(json.loads(local['content'][0]['text'])['note'])
+        for args in ({'note': 'stale', 'expected_revision': 0}, {'note': 'stale'},
+                     {'expected_revision': 1}, {'note': 'stale', 'expected_revision': True}):
+            self.assertIn('error', await self.call_at(url, 'task_checkpoint', **args))
+        self.assertEqual((await self.call_at(url, 'task_checkpoint'))['note'], note)
+        await self.api('workspace-revoke', nonce=issued['nonce'])
+        _, new, _ = await self.issue(mode='standard', tools=tools)
+        self.assertIsNone((await self.call_at(new, 'task_checkpoint'))['note'])
+        self.assertEqual((await self.call_at(new, 'read_log', path=log, lines=1))['lines'], ['Zero timeout'])
+
+    async def test_diagnostics_are_opt_in_and_strict(self):
+        _, url, _ = await self.issue(mode='standard', tools=['read_text'])
+        self.assertIn('error', await self.call_at(url, 'read_log', path='hello.txt'))
+        self.assertIn('error', await self.call_at(url, 'find_files'))
+        _, url, _ = await self.issue(mode='standard', tools=['find_files', 'read_log'])
+        for args in ({'limit': False}, {'limit': 101}, {'kind': 'exe'}, {'hidden': True}):
+            self.assertIn('error', await self.call_at(url, 'find_files', **args))
+        for args in ({'before': -1}, {'before': 0}, {'lines': 201}, {'lines': True},
+                     {'query': ''}, {'context': 2}, {'query': 'x', 'lines': 2}, {'cmd': 'x'}):
+            self.assertIn('error', await self.call_at(url, 'read_log', path='hello.txt', **args))
+        self.assertIn('error', await self.call_at(url, 'task_checkpoint'))
+        self.assertIn('error', await self.call_at(url, 'read_text', path='hello.txt'))
+        _, url, _ = await self.issue(mode='draft', advanced=True,
+                                     tools=['read_text', 'write_text', 'edit_text', 'find_files', 'read_log'])
+        self.assertNotIn('read_log', [t['name'] for t in await self.list_at(url)])
+
+    async def test_tool_check_requires_separate_approval_and_never_accepts_shell_input(self):
+        tools = ['read_text', 'write_text', 'edit_text', 'request_tool_check', 'request_tests']
+        issued, url, _ = await self.issue(mode='hybrid', tools=tools)
+        listing = {t['name']: t for t in await self.list_at(url)}
+        self.assertNotIn('request_tests', listing)
+        self.assertIn('request_status', listing)
+        self.assertEqual(listing['request_tool_check']['inputSchema']['properties'], {})
+        with patch('gateway.workspace.toolcheck.check_tools', return_value={'tools': {'git': True}}) as check:
+            self.assertIn('error', await self.call_at(url, 'request_tool_check', command='x'))
+            key = (await self.call_at(url, 'request_tool_check'))['request_id']
+            self.assertEqual((await self.call_at(url, 'request_status', request_id=key))['status'], 'pending')
+            review = await self.api('review', request_id=key)
+            self.assertIn('-NoProfile', review['diff'])
+            await self.api('approve', request_id=key, confirm='invalid', status=409)
+            await self.api('reject', request_id=key)
+            self.assertEqual((await self.call_at(url, 'request_status', request_id=key))['status'], 'rejected')
+            check.assert_not_called()
+            key = (await self.call_at(url, 'request_tool_check'))['request_id']
+            review = await self.api('review', request_id=key)
+            await self.api('approve', request_id=key, confirm=review['confirm'])
+            check.assert_called_once_with()
+            self.assertEqual(await self.call_at(url, 'request_status', request_id=key),
+                             {'status': 'completed', 'tools': {'git': True}})
+            await self.api('approve', request_id=key, confirm=review['confirm'], status=409)
+            self.assertFalse(self.backend.workspace.journal.entries)
+            stale = (await self.call_at(url, 'request_tool_check'))['request_id']
+            review = await self.api('review', request_id=stale)
+            await self.api('workspace-revoke', nonce=issued['nonce'])
+            await self.api('approve', request_id=stale, confirm=review['confirm'], status=409)
+            check.assert_called_once_with()
+
+    async def test_external_log_directory_is_link_scoped_and_revocable(self):
+        external = temporary(self)
+        (external / 'app.log').write_bytes(b'ERROR in worker\n')
+        (external / 'secret.txt').write_bytes(b'private')
+        (external / 'private.log').write_bytes(b'private')
+        (external / '.mcpignore').write_text('private.log')
+        issued, url, _ = await self.issue(mode='standard', tools=['find_files', 'read_log'])
+        nonce = issued['nonce']
+        self.assertIn('error', await self.call_at(url, 'find_files', scope='logs'))
+        for path in (self.root, self.root.parent, self.root / 'unknown'):
+            await self.api('attach-logs', nonce=nonce, path=str(path), status=409)
+        await self.api('attach-logs', nonce='wrong', path=str(external), status=409)
+        await self.api('attach-logs', nonce=nonce, path=str(external))
+        await self.api('attach-logs', nonce=nonce, path=str(external), status=409)
+        logs = await self.call_at(url, 'find_files', scope='logs')
+        self.assertEqual([item['path'] for item in logs['items']], ['app.log'])
+        self.assertNotIn('scanned', logs)
+        self.assertNotIn(str(external), str(logs))
+        self.assertNotIn(str(external), self.store.path.read_text('utf8'))
+        self.assertEqual((await self.call_at(url, 'read_log', scope='logs', path='app.log'))['lines'],
+                         ['ERROR in worker'])
+        for path in ('../app.log', 'secret.txt', 'private.log', str(external / 'app.log')):
+            self.assertIn('error', await self.call_at(url, 'read_log', scope='logs', path=path))
+        local = await self.rpc('tools/call', {'name': 'find_files', 'arguments': {'scope': 'logs'}}, local=True)
+        self.assertTrue(local['isError'])
+        await self.api('detach-logs', nonce=nonce)
+        self.assertIn('error', await self.call_at(url, 'read_log', scope='logs', path='app.log'))
+        await self.api('attach-logs', nonce=nonce, path=str(external))
+        await self.api('workspace-revoke', nonce=nonce)
+        _, new, _ = await self.issue(mode='standard', tools=['find_files', 'read_log'])
+        self.assertIn('error', await self.call_at(new, 'find_files', scope='logs'))
+
+    async def test_external_log_late_result_is_discarded_when_detached(self):
+        external = temporary(self)
+        (external / 'app.log').write_bytes(b'SECRET\n')
+        issued, url, _ = await self.issue(mode='standard', tools=['read_log'])
+        await self.api('attach-logs', nonce=issued['nonce'], path=str(external))
+        started, release = threading.Event(), threading.Event()
+
+        def delayed(tree, args):
+            started.set()
+            release.wait(5)
+            return {'lines': ['SECRET']}
+
+        with patch('gateway.workspace.read_log', side_effect=delayed):
+            call = asyncio.create_task(self.call_at(url, 'read_log', scope='logs', path='app.log'))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                await self.api('detach-logs', nonce=issued['nonce'])
+                await self.api('attach-logs', nonce=issued['nonce'], path=str(external))
+            finally:
+                release.set()
+            data = await call
+        self.assertIn('error', data)
+        self.assertNotIn('SECRET', str(data))
+
+    @unittest.skipUnless(os.getenv('GATEWAY_EDGE_TEST') == '1', 'Optional Edge + Playwright test')
+    async def test_edge_agent_permissions_logs_and_fixed_check(self):
+        from playwright.async_api import async_playwright, expect
+
+        ticket = (await self.api('ticket'))['value']
+        external = temporary(self)
+        (external / 'demo.log').write_bytes(b'live\n')
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel='msedge', headless=True)
+            page = await browser.new_page(viewport={'width': 360, 'height': 780})
+            page.set_default_timeout(6000)
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            await page.goto(self.panel + '/#' + ticket)
+            await page.locator('#folder-list .service').click()
+            await expect(page.locator('#agent-tools summary')).to_contain_text('0 / 8')
+            await page.locator('#agent-tools summary').click()
+            await page.get_by_role('button', name='开启排错组合').click()
+            await expect(page.locator('#dialog')).to_contain_text('不会开放命令执行')
+            await page.locator('#confirm').click()
+            await expect(page.locator('#agent-tools summary')).to_contain_text('3 / 8')
+            self.assertNotIn('request_tool_check', self.backend.allowed())
+            await page.get_by_role('switch', name='申请检查开发工具').click()
+            await page.locator('#confirm').click()
+            await expect(page.locator('#agent-tools summary')).to_contain_text('4 / 8')
+            self.assertNotIn('request_tests', self.backend.allowed())
+            self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
+            _, url, _ = await self.issue(mode='standard', tools=self.backend.allowed())
+            await page.reload()
+            await page.locator('#folder-list .service').click()
+            with patch('gateway.http.pick_directory', return_value=str(external)):
+                await page.get_by_role('button', name='添加日志目录').click()
+            await expect(page.locator('#dialog')).to_contain_text(str(external))
+            await page.locator('#confirm').click()
+            detach = page.get_by_role('button', name='撤销日志目录')
+            await expect(detach).to_be_visible()
+            self.assertEqual((await self.call_at(url, 'find_files', scope='logs'))['items'][0]['path'], 'demo.log')
+            await detach.click()
+            await expect(page.get_by_role('button', name='添加日志目录')).to_be_visible()
+            self.assertIn('error', await self.call_at(url, 'find_files', scope='logs'))
+            key = (await self.call_at(url, 'request_tool_check'))['request_id']
+            await page.get_by_role('button', name='核对命令').click(timeout=12000)
+            await expect(page.locator('#file-diff')).to_contain_text('-NoProfile')
+            with patch.dict(os.environ, {'PATH': ''}):
+                async with page.expect_response('**/api/approve') as approved:
+                    await page.get_by_role('button', name='允许检查一次').click()
+                self.assertTrue((await approved.value).ok)
+            result = await self.call_at(url, 'request_status', request_id=key)
+            self.assertEqual(result['status'], 'completed')
+            self.assertFalse(any(result['tools'].values()))
+            self.assertFalse(errors)
+            await browser.close()
+
+    async def test_image_approval_is_single_use_isolated_and_bounded(self):
+        import base64
+        from test_workspace_image import make_png, url as png_url
+
+        _, url, _ = await self.issue(mode='hybrid', tools=[
+            'read_text', 'write_text', 'edit_text', 'request_image', 'request_tool_check'])
+        self.assertIn('error', await self.call_at(url, 'request_image', path='hello.txt'))
+        request = await self.call_at(url, 'request_image')
+        key = request['request_id']
+        self.assertEqual(request['status'], 'pending')
+        self.assertIn('error', await self.call_at(url, 'request_image'))
+        entry = await self.api('review', request_id=key)
+        params = dict(request_id=key, confirm=entry['confirm'])
+        await self.api('approve', **params, status=409)
+        await self.api('approve-image', **params, image='bad', status=409)
+        check = (await self.call_at(url, 'request_tool_check'))['request_id']
+        other = await self.api('review', request_id=check)
+        raw = make_png(before=[(b'tEXt', b'private' * 11000)])
+        await self.api('approve-image', request_id=check, confirm=other['confirm'], image=png_url(raw), status=409)
+        for op, size in [('review', 70000), ('approve-image', 3 * 1024 * 1024)]:
+            response = await self.client.post(self.panel + '/api/' + op, json={'image': 'A' * size},
+                headers={'Authorization': 'Bearer ' + self.hub.admin_token})
+            self.assertEqual(response.status_code, 413)
+        params['confirm'] = (await self.api('review', request_id=key))['confirm']
+        done = await self.api('approve-image', **params, image=png_url(raw))
+        self.assertEqual(done, {'status': 'ready'})
+        await self.api('approve-image', **params, image=png_url(raw), status=409)
+        self.assertNotIn('iVBORw0KGgo', str(await self.api('state')))
+        self.assertNotIn('iVBORw0KGgo', self.store.path.read_text('utf8'))
+        arguments = {'name': 'request_status', 'arguments': {'request_id': key}}
+        self.assertTrue((await self.rpc('tools/call', arguments, local=True))['isError'])
+        results = await asyncio.gather(*(self.rpc('tools/call', arguments, url=url) for _ in range(2)))
+        self.assertEqual(sorted(len(r['content']) for r in results), [1, 2])
+        image = next(r['content'][1] for r in results if len(r['content']) == 2)
+        self.assertEqual((image['type'], image['mimeType']), ('image', 'image/png'))
+        self.assertEqual(base64.b64decode(image['data']), make_png())
+        self.assertEqual((await self.call_at(url, 'request_status', request_id=key))['status'], 'consumed')
+
+    async def test_image_expiry_and_revocation_release_contents(self):
+        from test_workspace_image import make_png, url as png_url
+
+        issued, url, _ = await self.issue(mode='standard', tools=['request_image'])
+        for expire in (True, False):
+            key = (await self.call_at(url, 'request_image'))['request_id']
+            confirm = (await self.api('review', request_id=key))['confirm']
+            with patch('gateway.workspace.IMAGE_TTL', .05 if expire else 120):
+                await self.api('approve-image', request_id=key, confirm=confirm, image=png_url(make_png()))
+            if expire:
+                await asyncio.sleep(.12)
+                self.assertIsNone(self.backend.workspace.shared_image)
+                self.assertEqual((await self.call_at(url, 'request_status', request_id=key))['status'], 'expired')
+            else:
+                await self.api('workspace-revoke', nonce=issued['nonce'])
+                self.assertIsNone(self.backend.workspace.shared_image)
+                self.assertNotIn(key, self.backend.workspace.results)
+
+    @unittest.skipUnless(os.getenv('GATEWAY_EDGE_TEST') == '1', 'Optional Edge + Playwright test')
+    async def test_edge_image_preview_and_stop_background_test(self):
+        from playwright.async_api import async_playwright, expect
+        from test_workspace_image import make_png
+
+        tests = self.root / 'tests'
+        tests.mkdir()
+        (tests / 'test_demo.py').write_bytes(b'import time\ntime.sleep(60)\n')
+        ticket = (await self.api('ticket'))['value']
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel='msedge', headless=True)
+            page = await browser.new_page(viewport={'width': 360, 'height': 780})
+            page.set_default_timeout(12000)
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            await page.goto(self.panel + '/#' + ticket)
+            await page.locator('#folder-list .service').click()
+            await page.locator('#agent-tools summary').click()
+            for n, name in enumerate(['申请后台测试', '申请分享图片'], 1):
+                await page.get_by_role('switch', name=name).click()
+                await page.locator('#confirm').click()
+                await expect(page.locator('#agent-tools summary')).to_contain_text(f'{n} / 8')
+            _, url, _ = await self.issue(mode='standard', tools=self.backend.allowed())
+            key = (await self.call_at(url, 'request_image'))['request_id']
+            await page.get_by_role('button', name='选择图片').click()
+            send = page.get_by_role('button', name='仅分享这张图')
+            await expect(send).to_be_disabled()
+            await page.locator('#image-picker').set_input_files({
+                'name': 'private-name.png', 'mimeType': 'image/png', 'buffer': make_png(1800, 240)})
+            await expect(send).to_be_enabled()
+            self.assertEqual(await page.locator('#image-preview').evaluate('e => e.naturalWidth'), 1600)
+            self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
+            async with page.expect_response('**/api/approve-image') as approved:
+                await send.click()
+            self.assertTrue((await approved.value).ok)
+            result = await self.rpc('tools/call', {'name': 'request_status', 'arguments': {'request_id': key}}, url=url)
+            self.assertNotIn('private-name', str(result))
+            self.assertEqual(result['content'][1]['type'], 'image')
+            key = (await self.call_at(url, 'request_test_job'))['request_id']
+            await page.get_by_role('button', name='核对测试').click()
+            await expect(page.locator('#dialog')).to_contain_text('120 秒')
+            await page.locator('#job-timeout').select_option('1800')
+            await page.get_by_role('button', name='信任并运行测试').click()
+            await expect(page.locator('#job-status')).to_contain_text('30 分钟')
+            await page.get_by_role('button', name='停止后台测试').click()
+            self.assertEqual((await self.job_result(url, key))['status'], 'cancelled')
+            await expect(page.locator('#job-status')).to_contain_text('已停止')
+            self.assertFalse(errors)
+            await browser.close()
+
+    @unittest.skipUnless(os.getenv('GATEWAY_EDGE_TEST') == '1', 'Optional Edge + Playwright test')
+    async def test_edge_approval_profiles_and_custom(self):
+        from playwright.async_api import async_playwright, expect
+        from gateway.workspace import READ
+
+        ticket = (await self.api('ticket'))['value']
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel='msedge', headless=True)
+            page = await browser.new_page(viewport={'width': 360, 'height': 780})
+            await page.goto(self.panel + '/#' + ticket)
+            await page.locator('#folder-list .service').click()
+            profiles = page.locator('#ws-profiles')
+            await expect(profiles.locator('button')).to_have_text(['要求审核', '自动审核', '完整访问'])
+            await expect(profiles.get_by_role('button', name='完整访问')).to_be_enabled()
+            active = profiles.locator('button[aria-pressed=true]')
+            await expect(active).to_have_text('要求审核')
+            await profiles.get_by_role('button', name='自动审核').click()
+            await expect(active).to_have_text('自动审核')
+            self.assertEqual(set(self.backend.allowed()), set(READ))
+            await profiles.get_by_role('button', name='要求审核').click()
+            await expect(active).to_have_text('要求审核')
+            self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
+            await page.locator('#agent-tools summary').click()
+            await page.get_by_role('switch', name='申请后台测试').click()
+            await page.locator('#confirm').click()
+            await expect(page.get_by_role('switch', name='申请后台测试')).to_be_checked()
+            self.assertIn('request_test_job', self.backend.allowed())
+            self.assertNotIn('request_shell', self.backend.allowed())
+            await browser.close()
+
+    @unittest.skipUnless(os.getenv('GATEWAY_EDGE_TEST') == '1', 'Optional Edge + Playwright test')
+    async def test_edge_hints_follow_the_active_connection_without_private_data(self):
+        from playwright.async_api import async_playwright, expect
+
+        issued, url, _ = await self.issue(mode='standard', tools=['find_files', 'read_log', 'task_checkpoint'])
+        await self.call_at(url, 'task_checkpoint', note='PRIVATE_TASK_NOTE', expected_revision=0)
+        ticket = (await self.api('ticket'))['value']
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel='msedge', headless=True)
+            page = await browser.new_page(viewport={'width': 360, 'height': 780})
+            await page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => {window.copied = text;}}})")
+            await page.goto(self.panel + '/#' + ticket)
+            await page.locator('#folder-list .service').click()
+            async def copy(label, marker):
+                await page.evaluate('window.copied = null')
+                await page.get_by_role('button', name=label).click()
+                await page.wait_for_function('window.copied !== null')
+                value = await page.evaluate('window.copied')
+                self.assertIn(marker, value)
+                for secret in [str(self.root), issued['value'], issued['nonce'], 'PRIVATE_TASK_NOTE']:
+                    self.assertNotIn(secret, value)
+                return value
+            data = await copy('复制排错提示词', 'read_log')
+            self.assertNotIn('scope="logs"', data)
+            resume = await copy('复制续接提示词', 'task_checkpoint')
+            self.assertNotIn('draft_status', resume)
+            self.assertNotIn('request_status', resume)
+            external = temporary(self)
+            await self.api('attach-logs', nonce=issued['nonce'], path=str(external))
+            await expect(page.get_by_role('button', name='撤销日志目录')).to_be_visible(timeout=12000)
+            data = await copy('复制排错提示词', 'scope="logs"')
+            self.assertNotIn(str(external), data)
+            await self.api('workspace-revoke', nonce=issued['nonce'])
+            await expect(page.get_by_role('button', name='复制续接提示词')).to_have_count(0, timeout=12000)
+            await browser.close()
+
+    async def test_resume_latest_job_and_local_timeout_control(self):
+        (self.root / 'tests').mkdir()
+        _, url, _ = await self.issue(mode='standard', tools=['request_test_job', 'task_checkpoint'])
+        self.assertIn('error', await self.call_at(url, 'request_test_job', timeout=600))
+        key, confirm = await self.job_request(url)
+        for timeout in (0, 121, True, '600', 600.0, 1801, None):
+            await self.api('approve', request_id=key, confirm=confirm, timeout=timeout, status=409)
+        state = await self.call_at(url, 'task_checkpoint')
+        self.assertEqual(state['test_job'], {'request_id': key, 'status': 'pending'})
+        with patch('gateway.workspace.testjob.run_job', return_value={'status': 'completed', 'exit_code': 5}) as job:
+            await self.api('approve', request_id=key, confirm=confirm, timeout=600)
+            await self.job_result(url, key)
+            self.assertEqual(job.call_args.kwargs, {'timeout': 600})
+        await self.client.aclose()
+        self.client = httpx.AsyncClient(timeout=40, trust_env=False)
+        checkpoint = await self.call_at(url, 'task_checkpoint')
+        self.assertEqual(checkpoint['test_job'], {'request_id': key, 'status': 'completed', 'exit_code': 5})
+        self.assertEqual(checkpoint['revision'], 0)
+        local = await self.rpc('tools/call', {'name': 'task_checkpoint', 'arguments': {}}, local=True)
+        self.assertNotIn(key, str(local))
+        self.assertNotIn('test_job', json.loads(local['content'][0]['text']))
+        second, _ = await self.job_request(url)
+        self.assertEqual((await self.call_at(url, 'task_checkpoint'))['test_job']['request_id'], second)
+        await self.api('reject', request_id=second)
+        self.assertEqual((await self.call_at(url, 'task_checkpoint'))['test_job']['status'], 'rejected')
+
+    async def job_request(self, url):
+        data = await self.call_at(url, 'request_test_job')
+        self.assertEqual(data.get('status'), 'pending', data)
+        key = data['request_id']
+        review = await self.api('review', request_id=key)
+        self.assertIn('unittest', review['diff'])
+        return key, review['confirm']
+
+    async def job_result(self, url, key):
+        for _ in range(100):
+            outcome = await self.call_at(url, 'request_status', request_id=key)
+            if outcome.get('status') != 'running':
+                return outcome
+            await asyncio.sleep(.05)
+        self.fail('background job did not settle')
+
+    async def test_background_job_approved_once_returns_result_without_text(self):
+        tests = self.root / 'tests'
+        tests.mkdir()
+        test = tests / 'test_sample.py'
+        code = ('import unittest, pathlib\nclass Demo(unittest.TestCase):\n'
+                ' def test_demo(self):\n  pathlib.Path("ran").touch()\n  self.fail("PRIVATE_BODY")\n')
+        test.write_text(code, encoding='utf8')
+        tools = ['read_text', 'write_text', 'edit_text', 'request_test_job', 'request_tests']
+        _, url, _ = await self.issue(mode='hybrid', tools=tools)
+        listing = [tool['name'] for tool in await self.list_at(url)]
+        self.assertNotIn('request_tests', listing)
+        self.assertIn('request_test_job', listing)
+        self.assertIn('error', await self.call_at(url, 'request_test_job', command='other'))
+        key, confirm = await self.job_request(url)
+        self.assertFalse((self.root / 'ran').exists())
+        started = await self.api('approve', request_id=key, confirm=confirm)
+        self.assertEqual(started['status'], 'running')
+        await self.api('approve', request_id=key, confirm=confirm, status=409)
+        result = await self.job_result(url, key)
+        self.assertEqual(result['status'], 'completed')
+        self.assertNotEqual(result['exit_code'], 0)
+        self.assertNotIn('PRIVATE_BODY', str(result) + str(await self.api('state')))
+        self.assertTrue((self.root / 'ran').exists())
+        test.write_text(code.replace('self.fail("PRIVATE_BODY")', 'pass'), encoding='utf8')
+        key, confirm = await self.job_request(url)
+        await self.api('approve', request_id=key, confirm=confirm)
+        self.assertEqual((await self.job_result(url, key))['exit_code'], 0)
+        self.assertFalse(self.backend.workspace.journal.entries)
+
+    async def test_background_job_cancel_expire_and_revoke(self):
+        (self.root / 'tests').mkdir()
+        tools = ['request_test_job', 'read_text', 'write_text', 'edit_text']
+        started, exited = threading.Event(), threading.Event()
+
+        def fake(root, cancel, *, timeout=120):
+            started.set()
+            try:
+                return {'status': 'cancelled' if cancel.wait(5) else 'timed_out'}
+            finally:
+                exited.set()
+
+        with patch('gateway.workspace.testjob.run_job', side_effect=fake):
+            for action in ['cancel-test-job', 'workspace-revoke', 'expire', 'tools', 'stop']:
+                started.clear()
+                exited.clear()
+                issued, url, _ = await self.issue(mode='hybrid', tools=tools)
+                key, confirm = await self.job_request(url)
+                await self.api('approve', request_id=key, confirm=confirm)
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.assertEqual((await self.call_at(url, 'request_status', request_id=key))['status'], 'running')
+                self.assertIn('error', await self.call_at(url, 'request_test_job'))
+                self.assertEqual((await self.call_at(url, 'read_text', path='hello.txt'))['text'], 'hello\r\n')
+                if action == 'cancel-test-job':
+                    await self.api(action, request_id='stale', status=409)
+                    self.assertFalse(exited.is_set())
+                    await self.api(action, request_id=key)
+                    self.assertEqual((await self.job_result(url, key))['status'], 'cancelled')
+                elif action == 'expire':
+                    self.backend.grant.workspace_link.expires = 0
+                elif action == 'tools':
+                    await self.api(action, allowed=['read_text'])
+                elif action == 'stop':
+                    await self.api(action)
+                else:
+                    await self.api(action, nonce=issued['nonce'])
+                self.assertTrue(await asyncio.to_thread(exited.wait, 2), action)
+                await asyncio.sleep(.05)
+                self.assertIsNone(self.backend.workspace.info()['test_job'])
 
     async def switch_client_after_unread_batch(self, url, operations):
         """Send one batch, read only response headers, then replace the whole client."""

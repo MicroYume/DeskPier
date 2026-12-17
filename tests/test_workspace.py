@@ -1027,9 +1027,13 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             payload = response.request.post_data_json
             self.assertEqual(payload["mode"], "standard")
             self.assertEqual(payload["confirm"], names)
-            edited = await post("edit_text", path="hello.txt", find="hello", replacement="partial")
-            self.assertFalse(edited.get("isError"), edited)
-            request_id = json.loads(edited["content"][0]["text"])["request_id"]
+            self.assertTrue(self.backend.grant.workspace_link.continuous)
+            edit = asyncio.create_task(post("edit_text", path="hello.txt", find="hello", replacement="partial"))
+            async with asyncio.timeout(4):
+                while not self.backend.workspace.pending:
+                    await asyncio.sleep(.04)
+            self.assertFalse(edit.done())
+            request_id = next(iter(self.backend.workspace.pending))
             self.assertEqual(self.file.read_bytes(), b"hello\r\n")
             self.assertTrue((await post("write_text", path="new.txt", text="blocked"))["isError"])
             self.assertTrue((await post("draft_status"))["isError"])
@@ -1037,6 +1041,9 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.backend.spec.allowed_tools, original_allowed)
             self.assertEqual(await self.rpc(), names)
             await self.api("reject", request_id=request_id)
+            edited = await asyncio.wait_for(edit, 3)
+            self.assertFalse(edited.get("isError"), edited)
+            self.assertEqual(json.loads(edited["content"][0]["text"])["status"], "rejected")
             self.assertEqual(self.file.read_bytes(), b"hello\r\n")
             await expect(page.locator("[data-op=draft-preview]")).to_have_count(0)
             self.assertFalse(errors, errors)
@@ -1358,9 +1365,12 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             drafted = await post("write_text", path="hello.txt", text="hybrid browser", expected_revision=0)
             self.assertFalse(drafted.get("isError"), drafted)
             self.assertEqual(json.loads(drafted["content"][0]["text"])["revision"], 1)
-            ordinary = await post("make_directory", path="needs-approval")
-            self.assertFalse(ordinary.get("isError"), ordinary)
-            request_id = json.loads(ordinary["content"][0]["text"])["request_id"]
+            ordinary = asyncio.create_task(post("make_directory", path="needs-approval"))
+            async with asyncio.timeout(4):
+                while not self.backend.workspace.pending:
+                    await asyncio.sleep(.04)
+            self.assertFalse(ordinary.done())
+            request_id = next(iter(self.backend.workspace.pending))
             self.assertEqual(self.file.read_bytes(), b"hello\r\n")
             self.assertFalse((self.root / "needs-approval").exists())
             await expect(page.locator("[data-op=draft-preview]")).to_contain_text("1 个文件")
@@ -1372,6 +1382,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await expect(start).to_be_visible()
             await expect(page.locator("[data-op=workspace-link]")).to_be_hidden()
             await self.api("review", request_id=request_id, status=409)
+            self.assertTrue((await asyncio.wait_for(ordinary, 3))["isError"])
             self.assertEqual(self.file.read_bytes(), b"hello\r\n")
             self.assertFalse((self.root / "needs-approval").exists())
             self.assertEqual((await self.client.head(url, headers=headers)).status_code, 404)
@@ -1489,10 +1500,10 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await page.locator("[data-op=add-folder]").click()
             await expect(page.locator("main h1")).to_have_text("文档示例")
             self.sid = await page.locator("#folder-list .active").get_attribute("data-sid")
-            await expect(page.locator(".badge")).to_contain_text("4 / 12")
+            await expect(page.locator(".badge")).to_contain_text("4 / 20")
             await page.get_by_role("switch", name="允许申请修改").click()
             await page.locator("#confirm").click()
-            await expect(page.locator(".badge")).to_contain_text("11 / 12")
+            await expect(page.locator(".badge")).to_contain_text("11 / 20")
             text = "<script>window.leak=true</script>\n这里是修改后的内容。\n"
             await self.request(path="hello.txt", text=text)
             await expect(page.locator(".pending")).to_be_visible()

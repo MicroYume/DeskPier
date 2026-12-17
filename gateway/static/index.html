@@ -3,10 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>DeskPier Preview · 本机控制台</title>
+    <title>DeskPier · 本机控制台</title>
     <meta name="description" content="DeskPier 在本机管理 MCP 服务、工具权限和 Gemini 连接。" />
     <link rel="icon" href="/gateway.ico" type="image/x-icon" />
     <link rel="stylesheet" href="/style.css" />
+    <script defer src="/capture.js"></script>
     <script defer src="/app.js"></script>
   </head>
   <body>
@@ -29,6 +30,7 @@
       <h1>请从本机打开面板</h1>
       <p>双击项目目录里的「打开面板.bat」，获取新的访问权限。</p>
     </div>
+    <div id="access-alert" class="wrap" role="status" hidden></div>
     <div id="workspace" class="wrap layout" hidden>
       <aside>
         <div class="aside-title">

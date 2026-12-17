@@ -20,13 +20,14 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 from .config import ADMIN, LOCAL, LOOPBACK, UserError, unique_fields
-from .runtime import SERVER_VERSION, Backend, caller
+from .runtime import SERVER_VERSION, Backend, caller, transport_receive
 from .workspace import add_folder, inspect_folder
 from .workspace.desktop import pick_directory
 
 STATIC = Path(__file__).with_name("static")
 FILES = {
     "/": ("index.html", "text/html"),
+    "/capture.js": ("capture.js", "text/javascript"),
     "/app.js": ("app.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
     "/gateway.ico": ("gateway.ico", "image/x-icon"),
@@ -106,6 +107,9 @@ class Panel:
         if op == "network" and hub.tunnel:
             await hub.tunnel.refresh()
             return JSONResponse({"base": hub.base})
+        if op == "emergency-stop":
+            hub.emergency_stop()
+            return JSONResponse({})
         if op in ("disconnect-all", "shutdown"):
             hub.disconnect_all()
             if op == "shutdown":
@@ -424,11 +428,13 @@ class Transport:
                 await send(message)
 
             guard = caller.set((True, link))
+            stream = transport_receive.set(receive)
             try:
                 # Strip the capability before handing off to the SDK.
                 clean = {**scope, "path": "/session", "raw_path": b"/session"}
                 return await b.mcp.handle_request(clean, receive, no_store)
             finally:
+                transport_receive.reset(stream)
                 caller.reset(guard)
         await response(scope, receive, send)
 

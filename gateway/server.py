@@ -52,9 +52,17 @@ def listener(app):
 
 async def serve(hub, sockets, on_ready=None):
     local, admin, _ = [s.getsockname()[1] for s in sockets]
+    panel = Panel(hub, admin, local)
+    normal = RequestBodyLimitMiddleware(panel, 65536)
+    image = RequestBodyLimitMiddleware(panel, 3 * 1024 * 1024)
+
+    async def limited_panel(scope, receive, send):
+        route = image if scope.get("path") == "/api/approve-image" else normal
+        await route(scope, receive, send)
+
     apps = [
         Transport(hub, port=local),
-        RequestBodyLimitMiddleware(Panel(hub, admin, local), 65536),
+        limited_panel,
         Transport(hub, public=True),
     ]
     servers = [listener(app) for app in apps]

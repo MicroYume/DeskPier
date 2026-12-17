@@ -364,26 +364,42 @@ class SourceSnapshotTests(unittest.TestCase):
         self.assertNotIn("保证连续", chain)
         self.assertIn("不承诺连续调用次数、无弹窗", chain)
 
-    def test_preview_release_naming_uses_runtime_version_and_shared_product(self):
+    def test_release_naming_uses_runtime_version_and_shared_product(self):
         portable = load_tool("build_portable")
         smoke = load_tool("smoke_portable")
-        expected = "DeskPier-1.7.0-preview.2"
+        expected = "DeskPier-1.7.0"
         self.assertEqual(self.module.PRODUCT_NAME, "DeskPier")
         self.assertEqual(portable.PRODUCT_NAME, "DeskPier")
         self.assertEqual(smoke.PRODUCT_NAME, "DeskPier")
-        self.assertEqual(portable.release_version(), "1.7.0-preview.2")
+        self.assertEqual(portable.release_version(), "1.7.0")
         self.assertEqual(self.module.archive_name("source"), expected + "-source.zip")
         self.assertEqual(portable.archive_name("windows-x64"), expected + "-windows-x64.zip")
 
-    def test_source_manifest_and_offline_snapshot(self):
-        required = {
+    def test_source_manifest_includes_runtime_and_fixtures(self):
+        required = self.required_sources()
+        self.assertLessEqual(required, set(self.module.MANIFEST))
+        for name in self.module.MANIFEST:
+            self.assertTrue((ROOT / name).is_file(), name)
+        self.assertLessEqual({'gateway/static/capture.js', 'gateway/workspace/terminal.py'}, set(self.module.SOURCES))
+
+    @staticmethod
+    def required_sources():
+        return {
+            "gateway/static/capture.js",
             "gateway/static/gateway.ico",
+            *(f"gateway/workspace/{module}.py" for module in (
+                "agent", "inspection", "discovery", "image", "running", "testjob", "toolcheck", "terminal", "command_log")),
+            *(f"tests/test_workspace_{module}.py" for module in (
+                "inspect", "discovery", "image", "jobs", "toolcheck", "terminal", "capture", "wait", "command_log")),
             "tools/workspace_chain.py",
             "tools/build_portable.py",
             "tools/smoke_portable.py",
             "tests/test_workspace_chain.py",
             "docs/连续调用测试.md",
         }
+
+    def test_source_manifest_and_offline_snapshot(self):
+        required = self.required_sources()
         self.assertLessEqual(required, set(self.module.MANIFEST))
         self.assertNotIn("从零开始.md", self.module.MANIFEST)
         self.assertEqual(len(self.module.MANIFEST), len(set(self.module.MANIFEST)))
@@ -397,7 +413,7 @@ class SourceSnapshotTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             archive_path = self.module.build(output)
         self.assertEqual(archive_path.parent, output)
-        self.assertEqual(archive_path.name, "DeskPier-1.7.0-preview.2-source.zip")
+        self.assertEqual(archive_path.name, "DeskPier-1.7.0-source.zip")
         self.assertEqual(
             archive_path.with_suffix(".zip.sha256").read_text("ascii").split()[1], archive_path.name
         )

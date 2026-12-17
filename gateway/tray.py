@@ -7,17 +7,27 @@ import threading
 
 from .config import ROOT
 
-OPEN, DISCONNECT, QUIT = 1, 2, 3
+OPEN, DISCONNECT, QUIT, EMERGENCY = 1, 2, 3, 4
 
 
 class Tray:
     def __init__(self, hub):
         self.hub = hub
         self.loop = asyncio.get_running_loop()
-        self.available = False
+        self.available = self.full_access = False
         self.hwnd = None
         self.closed = threading.Event()
         self.thread = threading.Thread(target=self.run, name="gateway-tray", daemon=True)
+
+    def set_access(self, active):
+        self.full_access = active
+        if self.available and self.hwnd:
+            import win32con
+            import win32gui
+            try:
+                win32gui.PostMessage(self.hwnd, win32con.WM_USER + 21, 0, 0)
+            except win32gui.error:
+                pass
 
     def dispatch(self, choice):
         if self.closed.is_set() or self.hub.shutdown.is_set():
@@ -32,6 +42,8 @@ class Tray:
                 )
             except OSError:
                 self.hub.log("gateway", "请双击「打开面板.bat」。")
+        elif choice == EMERGENCY:
+            self.hub.emergency_stop()
         elif choice in (DISCONNECT, QUIT):
             self.hub.disconnect_all()
             if choice == QUIT:
@@ -66,16 +78,21 @@ class Tray:
         event = c.WM_USER + 20
         taskbar = gui.RegisterWindowMessage("TaskbarCreated")
 
+        def tooltip():
+            return "DeskPier · 完整访问已开启" if self.full_access else "DeskPier"
+
         def show(hwnd):
             gui.Shell_NotifyIcon(
                 gui.NIM_ADD,
-                (hwnd, 1, gui.NIF_ICON | gui.NIF_MESSAGE | gui.NIF_TIP, event, icon, "DeskPier Preview"),
+                (hwnd, 1, gui.NIF_ICON | gui.NIF_MESSAGE | gui.NIF_TIP, event, icon, tooltip()),
             )
             self.available = True
 
         def receive(hwnd, msg, wparam, lparam):
             if msg == taskbar:
                 show(hwnd)
+            elif msg == event + 1:
+                gui.Shell_NotifyIcon(gui.NIM_MODIFY, (hwnd, 1, gui.NIF_TIP, event, icon, tooltip()))
             elif msg == event:
                 if lparam == c.WM_LBUTTONDBLCLK:
                     self.loop.call_soon_threadsafe(self.dispatch, OPEN)
@@ -84,6 +101,9 @@ class Tray:
                     try:
                         gui.AppendMenu(menu, c.MF_STRING, OPEN, "打开管理面板")
                         gui.AppendMenu(menu, c.MF_STRING, DISCONNECT, "关闭全部公网访问")
+                        if self.full_access:
+                            gui.AppendMenu(menu, c.MF_DISABLED, 0, "完整访问已开启")
+                        gui.AppendMenu(menu, c.MF_STRING, EMERGENCY, "紧急停止任务并撤销公网和完整访问")
                         gui.AppendMenu(menu, c.MF_SEPARATOR, 0, "")
                         gui.AppendMenu(menu, c.MF_STRING, QUIT, "停止 DeskPier 并退出")
                         x, y = gui.GetCursorPos()
@@ -112,7 +132,7 @@ class Tray:
         wc.style = c.CS_DBLCLKS
         atom = gui.RegisterClass(wc)
         try:
-            self.hwnd = gui.CreateWindow(atom, "DeskPier Preview", 0, 0, 0, 0, 0, 0, 0, instance, None)
+            self.hwnd = gui.CreateWindow(atom, "DeskPier", 0, 0, 0, 0, 0, 0, 0, instance, None)
             if not self.closed.is_set():
                 show(self.hwnd)
                 gui.PumpMessages()
