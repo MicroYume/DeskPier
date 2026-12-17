@@ -1,0 +1,47 @@
+.venv/
+.tmp/
+.state/
+servers.json
+__pycache__/
+*.py[cod]
+*.log
+.pytest_cache/
+.ruff_cache/
+servers.json.*
+servers.*.json
+!servers.example.json
+servers - *.json
+servers (*).json
+credentials.json
+secrets.json
+*.bak
+*.code-workspace
+*.zip
+*.zip.sha256
+*.har
+*.dmp
+/runtime/
+/试用/
+/待清理/
+/gateway test */
+dist/
+
+# Local configuration, credentials and tools
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.box-agent/
+.box-agent-scratch/
+.codegraph/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private development notes
+/协作记录/
+/项目交接.md
+/从零开始.md

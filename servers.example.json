@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "demo": {
+      "title": "模拟服务",
+      "command": "{python}",
+      "args": [
+        "-m",
+        "gateway.demo"
+      ],
+      "enabled": true,
+      "allowed_tools": [
+        "get_courses",
+        "get_todos"
+      ]
+    }
+  }
+}
