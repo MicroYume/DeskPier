@@ -8,6 +8,10 @@
 
 在中文面板中管理本地工作区和 stdio MCP 服务，分别设置工具权限和 Gemini 授权。每个工作区或服务都有独立的 Streamable HTTP 地址。首次启动只运行离线模拟服务，每次启动都默认关闭公网访问。
 
+## 注：
+
+使用前需自行安装Tailscale
+
 ## 1.7.0 Preview 2 · Windows x64
 
 这个预览版适用于 Windows x64。DeskPier 原名 Gemini MCP Gateway，启动脚本仍叫「启动网关.bat」。macOS 版尚未发布。
