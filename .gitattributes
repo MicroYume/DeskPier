@@ -1,0 +1,4 @@
+# Keep the original bytes of files used by the reproducible ZIP builders.
+* -text
+*.png binary
+*.ico binary
