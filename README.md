@@ -142,3 +142,7 @@ python -X utf8 -m unittest discover -s tests -v
 ## 项目来源
 
 本地工作区的设计受到 [Gemini-Bridge-Tailscale](https://github.com/Finch0714/Gemini-Bridge-Tailscale) 的启发。DeskPier 的工作区工具、审批、草稿和恢复逻辑独立实现。
+
+# 写给开发者的话
+
+**本项目为面向目标的许愿式 vibe coding 石山项目，本人并没有软件开发的经验，且深知这种开发方式会导致灾难性问题的出现，因此需要各位感兴趣的开发者协助项目的开发**
