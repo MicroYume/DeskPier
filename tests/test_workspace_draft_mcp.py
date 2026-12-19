@@ -26,6 +26,11 @@ def temporary(case):
 
 
 class WorkspaceRpc:
+    async def expand_workspace(self, page):
+        row = page.locator(f'article[data-sid="{self.sid}"] button.row')
+        if await row.get_attribute('aria-expanded') != 'true':
+            await row.click()
+
     async def asyncSetUp(self):
         self.root = temporary(self)
         self.original = b"hello\r\n"
@@ -136,7 +141,9 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             b' def test_timeout(self): self.assertEqual(handler.timeout, 30)\n')
         tools = [n for n in self.backend.tools if n != 'request_tests']
         issued, url, _ = await self.issue(mode='hybrid', tools=tools)
-        self.assertEqual(len(await self.list_at(url)), 21)
+        names = [tool['name'] for tool in await self.list_at(url)]
+        self.assertEqual(len(names), 22)
+        self.assertCountEqual(names, [*tools, 'draft_status', 'draft_batch'])
         self.assertEqual((await self.call_at(url, 'find_files', kind='project'))['items'][0]['project_root'], '.')
         path = (await self.call_at(url, 'find_files', kind='log'))['items'][0]['path']
         report = await self.call_at(url, 'read_log', path=path, query='ERROR')
@@ -324,22 +331,24 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             errors = []
             page.on('pageerror', lambda exc: errors.append(str(exc)))
             await page.goto(self.panel + '/#' + ticket)
-            await page.locator('#folder-list .service').click()
-            await expect(page.locator('#agent-tools summary')).to_contain_text('0 / 8')
+            await self.expand_workspace(page)
+            await expect(page.locator('#agent-tools summary')).to_contain_text('0 / 9')
             await page.locator('#agent-tools summary').click()
+            await page.locator('#read-tools > summary').click()
             await page.get_by_role('button', name='开启排错组合').click()
             await expect(page.locator('#dialog')).to_contain_text('不会开放命令执行')
             await page.locator('#confirm').click()
-            await expect(page.locator('#agent-tools summary')).to_contain_text('3 / 8')
+            await expect(page.locator('#agent-tools summary')).to_contain_text('3 / 9')
+            self.assertNotIn('vision_probe', self.backend.allowed())
             self.assertNotIn('request_tool_check', self.backend.allowed())
-            await page.get_by_role('switch', name='申请检查开发工具').click()
+            await page.get_by_role('button', name='启用 检查开发工具').click()
             await page.locator('#confirm').click()
-            await expect(page.locator('#agent-tools summary')).to_contain_text('4 / 8')
+            await expect(page.locator('#agent-tools summary')).to_contain_text('4 / 9')
             self.assertNotIn('request_tests', self.backend.allowed())
             self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
             _, url, _ = await self.issue(mode='standard', tools=self.backend.allowed())
             await page.reload()
-            await page.locator('#folder-list .service').click()
+            await self.expand_workspace(page)
             with patch('gateway.http.pick_directory', return_value=str(external)):
                 await page.get_by_role('button', name='添加日志目录').click()
             await expect(page.locator('#dialog')).to_contain_text(str(external))
@@ -435,12 +444,12 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             errors = []
             page.on('pageerror', lambda exc: errors.append(str(exc)))
             await page.goto(self.panel + '/#' + ticket)
-            await page.locator('#folder-list .service').click()
+            await self.expand_workspace(page)
             await page.locator('#agent-tools summary').click()
-            for n, name in enumerate(['申请后台测试', '申请分享图片'], 1):
-                await page.get_by_role('switch', name=name).click()
+            for n, name in enumerate(['启用 运行后台测试', '启用 分享图片'], 1):
+                await page.get_by_role('button', name=name).click()
                 await page.locator('#confirm').click()
-                await expect(page.locator('#agent-tools summary')).to_contain_text(f'{n} / 8')
+                await expect(page.locator('#agent-tools summary')).to_contain_text(f'{n} / 9')
             _, url, _ = await self.issue(mode='standard', tools=self.backend.allowed())
             key = (await self.call_at(url, 'request_image'))['request_id']
             await page.get_by_role('button', name='选择图片').click()
@@ -479,22 +488,22 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             browser = await pw.chromium.launch(channel='msedge', headless=True)
             page = await browser.new_page(viewport={'width': 360, 'height': 780})
             await page.goto(self.panel + '/#' + ticket)
-            await page.locator('#folder-list .service').click()
+            await self.expand_workspace(page)
             profiles = page.locator('#ws-profiles')
-            await expect(profiles.locator('button')).to_have_text(['要求审核', '自动审核', '完整访问'])
+            self.assertEqual(await profiles.locator('button').evaluate_all("buttons => buttons.map(b => b.getAttribute('aria-label'))"), ['要求审核', '自动审核', '完整访问'])
             await expect(profiles.get_by_role('button', name='完整访问')).to_be_enabled()
             active = profiles.locator('button[aria-pressed=true]')
-            await expect(active).to_have_text('要求审核')
+            await expect(active).to_have_accessible_name('要求审核')
             await profiles.get_by_role('button', name='自动审核').click()
-            await expect(active).to_have_text('自动审核')
+            await expect(active).to_have_accessible_name('自动审核')
             self.assertEqual(set(self.backend.allowed()), set(READ))
             await profiles.get_by_role('button', name='要求审核').click()
-            await expect(active).to_have_text('要求审核')
+            await expect(active).to_have_accessible_name('要求审核')
             self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
             await page.locator('#agent-tools summary').click()
-            await page.get_by_role('switch', name='申请后台测试').click()
+            await page.get_by_role('button', name='启用 运行后台测试').click()
             await page.locator('#confirm').click()
-            await expect(page.get_by_role('switch', name='申请后台测试')).to_be_checked()
+            await expect(page.get_by_role('button', name='停用 运行后台测试')).to_have_attribute('aria-pressed', 'true')
             self.assertIn('request_test_job', self.backend.allowed())
             self.assertNotIn('request_shell', self.backend.allowed())
             await browser.close()
@@ -511,7 +520,7 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page = await browser.new_page(viewport={'width': 360, 'height': 780})
             await page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => {window.copied = text;}}})")
             await page.goto(self.panel + '/#' + ticket)
-            await page.locator('#folder-list .service').click()
+            await self.expand_workspace(page)
             async def copy(label, marker):
                 await page.evaluate('window.copied = null')
                 await page.get_by_role('button', name=label).click()

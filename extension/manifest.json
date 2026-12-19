@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "DeskPier · Gemini 附图",
+  "version": "0.1.0",
+  "description": "先在 Gemini 已有对话点一次，再在共享中的 DeskPier 面板点一次。只附 PNG，由你发送消息。",
+  "minimum_chrome_version": "106",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "action": {"default_title": "1. 选择 Gemini 对话 → 2. 选择共享中的 DeskPier 面板"},
+  "background": {"service_worker": "worker.js"}
+}

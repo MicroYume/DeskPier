@@ -1,4 +1,4 @@
-"""Only read MagicDNS. Starting the gateway never starts or changes a Funnel."""
+"""Start local listeners first; only explicitly approved fixed routes can restore a Funnel."""
 
 import asyncio
 import logging
@@ -57,7 +57,7 @@ async def serve(hub, sockets, on_ready=None):
     image = RequestBodyLimitMiddleware(panel, 3 * 1024 * 1024)
 
     async def limited_panel(scope, receive, send):
-        route = image if scope.get("path") == "/api/approve-image" else normal
+        route = image if scope.get("path") in ("/api/approve-image", "/api/screen-frame") else normal
         await route(scope, receive, send)
 
     apps = [
@@ -79,6 +79,15 @@ async def serve(hub, sockets, on_ready=None):
         starts = [
             asyncio.create_task(b.action("start", {})) for b in hub.backends.values() if b.spec.enabled
         ]
+
+        async def restore():
+            generation = hub.fixed.generation
+            await hub.fixed.restore(starts_copy)
+            if generation == hub.fixed.generation:
+                await hub.addresses.restore()
+
+        starts_copy = tuple(starts)
+        starts.append(asyncio.create_task(restore()))
         await asyncio.wait([stop, *tasks], return_when=asyncio.FIRST_COMPLETED)
     finally:
         hub.disconnect_all()

@@ -15,30 +15,58 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 from .adapters import gemini_course_list, uses_xuexitong
 from .config import Store, UserError
-from .course_link import CourseLink, TemporaryLink, WorkspaceLink
+from .course_link import AddressLink, CourseLink, TemporaryLink, WorkspaceLink
+from .library import Library, ordinary
+from .fixed import FixedConnections
+from .addresses import Addresses
+from .address_route import AddressRoute
+from .skills import skill_call
 from .oauth import Grant
-from .workspace import ApprovalWait, connection_tool, TOOLS, SHELL, STATUS, Workspace, draft_tool, settled
+from .tool_calls import ToolCallLog
+from .workspace import ApprovalWait, connection_tool, TOOLS, SCREEN, SHELL, STATUS, Workspace, draft_tool, settled
 from .workspace import permissions as workspace_permissions
 from .workspace import validate as workspace_validate
+from .workspace.screen import FrameRequest, screen_action
 
 # The SDK copies this task context into its per-POST stateless server.
 caller = ContextVar("caller")
 transport_receive = ContextVar("transport_receive", default=None)
 
 
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.8.0"
+
+
+def call_source(public, token):
+    if isinstance(token, AddressRoute):
+        return "address"
+    return "link" if isinstance(token, TemporaryLink) else "oauth" if public else "local"
 
 
 class GatewayServer(Server):
     """Keep the local name private when a service has a public alias."""
 
-    def __init__(self, sid, public_id):
-        super().__init__(sid, version=SERVER_VERSION)
-        self.public_id = public_id
+    def __init__(self, backend):
+        super().__init__(backend.sid, version=SERVER_VERSION)
+        self.public_id = backend.public_id
+        self.vision = backend.workspace and backend.workspace.vision
+        if self.vision:
+            # Per-call links only. Never publish a directory of other callers' cards.
+            self.list_resources()(self.empty_catalog)
+            self.list_resource_templates()(self.empty_catalog)
+            self.read_resource()(self.read_card)
+
+    async def empty_catalog(self):
+        return []
+
+    async def read_card(self, uri):
+        return self.vision.read(*caller.get(), uri)
 
     def create_initialization_options(self, *args, **kwargs):
         options = super().create_initialization_options(*args, **kwargs)
-        if caller.get((False, ""))[0]:
+        public, token = caller.get((False, ""))
+        if self.vision and not self.vision.allowed(public, token):
+            options.capabilities.resources = None
+        if public:
             options.server_name = self.public_id
         return options
 
@@ -52,11 +80,17 @@ class Backend:
         self.hub = hub
         self.sid = sid
         self.spec = hub.store.settings.servers[sid]
+        self.run_epoch = 0
+        self.library_epoch = secrets.randbits(48)
         self.state = "stopped"
         self.error = ""
         self.tools = {}
+        # Optimistic concurrency for the console, not a credential. Distinct
+        # seeds also invalidate edits after a service is removed and re-added.
+        self.tools_revision = secrets.randbits(48)
         self.task = None
         self.workspace = Workspace(self) if self.spec.workspace else None
+        self.calls = None if self.workspace else ToolCallLog()
         self.mcp = self.session = self._grant = None
         self.local_token = secrets.token_urlsafe(32)
         self.serial = asyncio.Lock()
@@ -68,8 +102,12 @@ class Backend:
 
     @grant.setter
     def grant(self, value):
+        if self._grant is not value and self.fixed_link:
+            self.fixed_link.discard_draft()
         if self.workspace and self._grant is not value:
             self.workspace.invalidate(public_only=True)
+        if self._grant is not value:
+            self.tools_revision += 1
         self._grant = value
 
     def log(self, event):
@@ -79,21 +117,45 @@ class Backend:
     def public_id(self):
         return self.spec.public_id or self.sid
 
+    def extensions(self):
+        return self.hub.library.routes(self)
+
     def allowed(self):
-        return [k for k in self.tools if k in self.spec.allowed_tools]
+        allowed = set(self.spec.allowed_tools)
+        return [k for k in self.tools if k in allowed] + list(self.extensions())
+
+    @property
+    def fixed_link(self):
+        link = getattr(self.grant, "workspace_link", None)
+        return link if link and link.fixed else None
+
+    def fixed_tools(self):
+        if self.state != "running":
+            return []
+        if not self.workspace:
+            return self.allowed()
+        return self.connection_tools(hybrid=True) or self.connection_tools()
 
     def course_link_available(self):
         return bool(
             uses_xuexitong(self.sid, self.spec)
             and self.grant
             and self.state == "running"
+            and not self.fixed_link
             and self.spec.allowed_tools == self.allowed() == ["get_courses"]
         )
 
     def workspace_link_tools(self, *, draft=False, advanced=False, hybrid=False):
-        if not self.workspace or not self.grant or self.grant.refresh or self.state != "running":
+        if not self.grant or self.grant.refresh or self.state != "running":
             return []
-        names = [n for n in self.allowed() if n != "request_tests"]
+        return self.connection_tools(draft=draft, advanced=advanced, hybrid=hybrid)
+
+    def connection_tools(self, *, draft=False, advanced=False, hybrid=False):
+        if self.spec.aggregate:
+            return [] if draft or advanced or hybrid else self.allowed()
+        if not self.workspace:
+            return []
+        names = [n for n in self.spec.allowed_tools if n != "request_tests" and n in self.tools]
         selected = workspace_permissions(names)
         draft_tools = [name for name in selected if name in ("read_text", "write_text", "edit_text")]
         required = list(WorkspaceLink.ADVANCED_TOOLS[:3])
@@ -103,12 +165,12 @@ class Backend:
             chosen = set(selected).union(WorkspaceLink.ADVANCED_TOOLS)
             if not chosen.intersection(WorkspaceLink.HYBRID_REQUESTS):
                 chosen.discard("request_status")
-            return [name for name in WorkspaceLink.HYBRID_TOOLS if name in chosen]
+            return [name for name in WorkspaceLink.HYBRID_TOOLS if name in chosen] + list(self.extensions())
         if advanced:
             return list(WorkspaceLink.ADVANCED_TOOLS) if draft and draft_tools == required else []
         if draft:
             return draft_tools
-        return selected
+        return selected + list(self.extensions())
 
     def can_edit_adapter(self):
         return bool(
@@ -122,6 +184,7 @@ class Backend:
         link = self.grant and self.grant.course_link
         workspace_link = self.grant and self.grant.workspace_link
         return {
+            "fixed": self.hub.fixed.info(self),
             "workspace_link_tools": self.workspace_link_tools(),
             "workspace_hybrid_link_tools": self.workspace_link_tools(hybrid=True),
             "workspace_link": workspace_link.info() if workspace_link else None,
@@ -141,6 +204,13 @@ class Backend:
             "origin": "json" if self.spec.sealed else "codex" if self.spec.codex else "config",
             "linked": bool(self.grant and self.grant.refresh),
             "allowed": self.spec.allowed_tools,
+            "aggregate": self.spec.aggregate,
+            "extensions": list(self.extensions()),
+            "extension_revision": self.library_epoch,
+            "shared_public": ordinary(self) and any(b.grant for b in self.hub.library.consumers(self)),
+            "extension_skills": list(self.hub.library.skills(self)) if not ordinary(self) else [],
+            "tools_revision": self.tools_revision,
+            **(self.calls.summary() if self.calls else {}),
             "tools": [
                 {"name": t.name, "description": (t.description or "")[:200]} for t in self.tools.values()
             ],
@@ -149,8 +219,10 @@ class Backend:
     def check(self, public, token, *, discovery=False):
         if self.state != "running" or not token:
             return False
+        if isinstance(token, AddressLink):
+            return public and token.valid(self)
         if isinstance(token, WorkspaceLink):
-            current = self.workspace_link_tools(
+            current = self.fixed_tools() if token.fixed else self.workspace_link_tools(
                 draft=token.mode == "draft", advanced=token.advanced, hybrid=token.mode == "hybrid"
             )
             return bool(
@@ -195,7 +267,7 @@ class Backend:
             return []
         if isinstance(token, TemporaryLink):
             token.seen = True
-            self.log("临时地址已读取工具清单")
+            self.log("固定地址已读取工具清单" if getattr(token, "fixed", False) else "临时地址已读取工具清单")
         else:
             self.log("公网读取工具清单" if public else "本机读取工具清单")
         if self.full_access(public, token):
@@ -208,17 +280,22 @@ class Backend:
         names = token.tools if isinstance(token, WorkspaceLink) else self.allowed()
         if isinstance(token, WorkspaceLink) and token.mode == "draft":
             return [draft_tool(name, token.advanced) for name in names]
-        if isinstance(token, WorkspaceLink):
+        extensions = self.extensions()
+        if isinstance(token, WorkspaceLink) and self.workspace:
             return [
+                extensions[name].tool if name in extensions else
                 draft_tool(name, True) if token.mode == "hybrid" and name in WorkspaceLink.ADVANCED_TOOLS
                 else connection_tool(self.tools[name], token.continuous)
                 for name in names
             ]
-        return [self.tools[k] for k in names]
+        return [extensions[k].tool if k in extensions else self.tools[k] for k in names]
 
     async def call(self, name, arguments):
         public, token = caller.get()
         if isinstance(token, WorkspaceLink) and (not self.check(public, token) or name not in token.tools):
+            if token.fixed:
+                self.log("固定连接拒绝调用")
+                return failure("固定连接尚未获准或权限已变化，请在本机核对固定连接。")
             self.log("工作区临时地址拒绝调用")
             if token.mode in ("draft", "hybrid") and not token.active and self.check(public, token, discovery=True):
                 return failure("本机尚未批准草稿访问。请先核对连接模式和工具清单，再允许本次临时链接。")
@@ -236,12 +313,18 @@ class Backend:
                 )
             return failure("临时地址只允许无参数调用 get_courses。")
         # A queued request must never acquire a stronger grant retroactively.
-        policy = self.workspace and (self.workspace.access.mode, self.workspace.access.session_id)
+        epoch = self.library_epoch
+        policy = self.workspace and self.workspace.access.policy(token)
+        screen = self.workspace and self.workspace.screen
         async with self.serial:
-            if self.workspace and policy != (self.workspace.access.mode, self.workspace.access.session_id):
+            if name == SCREEN and self.workspace and screen is not self.workspace.screen:
+                return failure("共享窗口已变化，请重新调用。")
+            if epoch != self.library_epoch:
+                return failure("扩展权限已变化，请重新调用。")
+            if self.workspace and policy != self.workspace.access.policy(token):
                 return failure("审核方式已变化，请核对后重新调用。")
             response = await self.dispatch(name, arguments, public, token)
-        if not isinstance(response, ApprovalWait):
+        if not isinstance(response, (ApprovalWait, FrameRequest)):
             return response
         # Waiting for the human or a background worker must not hold either request lock.
         try:
@@ -266,6 +349,11 @@ class Backend:
         if not self.check(*caller.get()) or name not in permitted:
             self.log("拒绝未授权调用")
             return failure("该工具未获授权或服务已停止。")
+        route = self.extensions().get(name)
+        if route:
+            return await self.call_extension(route, arguments, public, token)
+        if not self.workspace:
+            return await self.forward_tool(name, arguments, public, token)
         if draft_link and not self.draft_check(draft_link, name):
             return failure("草稿临时链接的工具或授权已变化，请重新连接。")
         try:
@@ -276,14 +364,9 @@ class Backend:
                     arguments,
                     advanced=versioned and name in WorkspaceLink.ADVANCED_TOOLS,
                 )
-            elif self.workspace and isinstance(token, WorkspaceLink):
+            elif isinstance(token, WorkspaceLink):
                 workspace_validate(name, arguments)
-            if self.workspace:
-                result = await self.workspace.call(name, arguments, public, token)
-            else:
-                result = await self.session.call_tool(
-                    name, arguments, read_timeout_seconds=timedelta(seconds=120)
-                )
+            result = await self.workspace.call(name, arguments, public, token)
         except UserError as exc:
             self.log("工作区操作未完成")
             if draft_link and not self.draft_check(draft_link, name):
@@ -299,14 +382,85 @@ class Backend:
             return failure("调用权限已撤销。")
         if draft_link and not self.draft_check(draft_link, name):
             return failure("草稿临时链接的工具或授权已变化，请重新连接。")
-        if isinstance(result, ApprovalWait):
+        if isinstance(result, (ApprovalWait, FrameRequest)):
             return result
         self.log("工具返回错误" if result.isError else "工具调用完成")
-        if result.isError and uses_xuexitong(self.sid, self.spec) and arguments.get("cursor"):
-            return failure("续查失败，游标可能已经失效，请去掉 cursor 重新查询。")
-        if public and uses_xuexitong(self.sid, self.spec) and name == "get_courses":
-            return gemini_course_list(result)
         return result
+
+    async def call_extension(self, route, arguments, public, token):
+        target = route.target
+        epoch = self.library_epoch
+        source = call_source(public, token)
+        arguments = {} if arguments is None else arguments
+        if not isinstance(arguments, dict):
+            return failure("工具参数格式无效。")
+
+        def authorized():
+            if epoch != self.library_epoch or not self.check(public, token):
+                return False
+            current = self.extensions().get(route.tool.name)
+            return bool(current and current.target is target and current.original == route.original)
+
+        async def invoke():
+            if not authorized():
+                return failure("扩展授权已撤销。")
+            handle = self.calls.begin(route.tool, arguments, source) if self.calls else None
+            result, status = None, "interrupted"
+            try:
+                if target is None:
+                    result = skill_call(self.hub.library.skills(self), route.tool.name, arguments)
+                else:
+                    result = await target.forward_tool(route.original, arguments, public, token, guard=authorized)
+                if not authorized():
+                    status, result = "revoked", None
+                    return failure("扩展授权已撤销。")
+                status = "error" if result.isError else "completed"
+                self.log("扩展工具返回错误" if result.isError else "扩展工具调用完成")
+                return result
+            except UserError as exc:
+                status = "error"
+                return failure(str(exc))
+            except asyncio.CancelledError:
+                status = "cancelled"
+                raise
+            finally:
+                if handle:
+                    self.calls.finish(handle, status, result)
+
+        if target is None:
+            return await invoke()
+        # Only leaves (stdio) can be targets. Never borrow a target's local key.
+        async with target.serial:
+            return await invoke()
+
+    async def forward_tool(self, name, arguments, public, token, *, guard=None):
+        # Only count actual forwards, after queueing and the live access check.
+        if arguments is None:
+            arguments = {}
+        source = call_source(public, token)
+        handle = self.calls.begin(self.tools[name], arguments, source)
+        status, response = "interrupted", None
+        try:
+            result = await self.session.call_tool(name, arguments, read_timeout_seconds=timedelta(seconds=120))
+            if not (guard() if guard else self.check(*caller.get())) or name not in self.allowed():
+                status = "revoked"
+                return failure("调用权限已撤销。")
+            if uses_xuexitong(self.sid, self.spec):
+                if result.isError and arguments.get("cursor"):
+                    result = failure("续查失败，游标可能已经失效，请去掉 cursor 重新查询。")
+                elif public and name == "get_courses":
+                    result = gemini_course_list(result)
+            self.log("工具返回错误" if result.isError else "工具调用完成")
+            status, response = "error" if result.isError else "completed", result
+            return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception:  # noqa: BLE001 - keep backend exceptions out of responses and history
+            self.log("后端调用中断")
+            return failure("调用中断，请检查服务状态。")
+        finally:
+            self.calls.finish(handle, status, response)
 
     async def discover(self, session):
         tools, cursor = {}, None
@@ -323,19 +477,20 @@ class Backend:
 
     async def run(self):
         try:
-            server = GatewayServer(self.sid, self.public_id)
+            server = GatewayServer(self)
             server.list_tools()(self.list_tools)
             # Backend validates its own inputs. The live allowlist takes priority over the SDK cache.
             server.call_tool(validate_input=False)(self.call)
             manager = StreamableHTTPSessionManager(
                 server, stateless=True, json_response=True, max_request_body_size=1024 * 1024
             )
-            if self.workspace:
-                await asyncio.to_thread(self.workspace.journal.load)
+            if self.workspace or self.spec.aggregate:
+                if self.workspace:
+                    await asyncio.to_thread(self.workspace.journal.load)
                 async with manager.run():
-                    self.tools, self.mcp = TOOLS, manager
+                    self.tools, self.mcp = TOOLS if self.workspace else {}, manager
                     self.state = "running"
-                    self.log("工作区已启动")
+                    self.log("工作区已启动" if self.workspace else "全局网关已启动")
                     self.ready.set()
                     await self.exit.wait()
                 return
@@ -348,8 +503,10 @@ class Backend:
                 ):
                     await session.initialize()
                     self.tools = await self.discover(session)
+                    self.tools_revision += 1
                     self.session, self.mcp = session, manager
                     self.state = "running"
+                    self.hub.library.source_changed(self)
                     self.log("服务已启动")
                     self.ready.set()
                     while not self.exit.is_set():
@@ -365,6 +522,13 @@ class Backend:
         except Exception:  # noqa: BLE001 - isolate failed stdio processes and SDK task groups
             self.error = "服务连接失败，请检查启动程序、参数和工作目录。"
         finally:
+            self.hub.addresses.offline(self)
+            if self.state == "running" and ordinary(self):
+                self.hub.library.source_changed(self)
+            # Keep a grant from reattaching while an interrupted job drains.
+            self.state = "stopping"
+            if self.calls:
+                self.calls.reset()
             if self.workspace:
                 self.workspace.invalidate()
                 if self.workspace.job:
@@ -378,6 +542,7 @@ class Backend:
     async def start(self):
         if self.task and not self.task.done():
             return
+        self.run_epoch += 1
         self.error, self.state = "", "starting"
         self.exit, self.ready = asyncio.Event(), asyncio.Event()
         self.task = asyncio.create_task(self.run(), name=self.sid)
@@ -389,12 +554,18 @@ class Backend:
             await asyncio.gather(self.task, return_exceptions=True)
         if self.error:
             raise UserError(self.error)
+        if self.state == "running":
+            self.hub.addresses.online(self)
 
     async def stop(self):
+        self.hub.addresses.offline(self)
+        self.run_epoch += 1
         self.grant = None
         self.hub.release_tunnel()
         if self.task and not self.task.done():
             starting = self.state == "starting"
+            if self.state == "running" and ordinary(self):
+                self.hub.library.source_changed(self)
             self.state = "stopping"
             self.exit.set()
             if starting:
@@ -406,6 +577,8 @@ class Backend:
         self.error, self.state = "", "stopped"
 
     def permissions(self, names):
+        if self.spec.aggregate:
+            raise UserError("请从全局扩展库设置权限。")
         if not isinstance(names, list) or not all(isinstance(n, str) and n in self.tools for n in names):
             raise UserError("工具清单已变动，请刷新。")
         old = self.spec.allowed_tools
@@ -417,13 +590,28 @@ class Backend:
         except OSError:
             self.spec.allowed_tools = old
             raise
+        self.hub.addresses.revoke(self.hub.addresses.affected(self.sid))
+        self.tools_revision += 1
         self.grant = None
         self.hub.release_tunnel()
         if self.workspace:
             self.workspace.invalidate()
+        if set(old) != set(self.spec.allowed_tools):
+            consumers = list(self.hub.library.consumers(self)) if ordinary(self) else []
+            self.hub.fixed.revoke_auto([self, *consumers])
+            if consumers:
+                self.hub.library.source_changed(self)
         self.log("工具授权已更新")
 
+    def check_extension_revision(self, data):
+        # A Skill replacement can change the shared content without changing a single tool name.
+        if "extension_revision" in data and (
+            type(data["extension_revision"]) is not int or data["extension_revision"] != self.library_epoch
+        ):
+            raise UserError("扩展权限已变化，请重新核对后再连接。")
+
     def open_route(self, data):
+        self.check_extension_revision(data)
         if not self.hub.base or not self.allowed() or data.get("confirm") != self.allowed():
             raise UserError("请核对公网地址和工具清单后重试。")
         self.grant = Grant(self.hub.base, self.public_id, self.allowed())
@@ -506,6 +694,12 @@ class Backend:
                 return {"count": count}
 
     async def action(self, op, data):
+        if op.startswith("fixed-"):
+            return await self.hub.fixed.action(self, op[6:], data)
+        if self.workspace and op in ("screen-start", "screen-next", "screen-frame", "screen-stop", "screen-check"):
+            if self.hub.backends.get(self.sid) is not self:
+                raise UserError("服务已移除，请刷新。")
+            return await screen_action(self.workspace, op, data)
         if op == "draft-preview" and self.workspace:
             return await self.draft_preview(data.get("nonce"))
         if op == "draft-apply" and self.workspace:
@@ -517,37 +711,63 @@ class Backend:
         async with self.change:
             if self.hub.backends.get(self.sid) is not self:
                 raise UserError("服务已移除，请刷新。")
+            if self.fixed_link and op in (
+                "pair", "manual-id", "manual-secret", "workspace-link", "workspace-approve",
+                "workspace-revoke", "course-link", "connect", "public",
+            ):
+                raise UserError("请使用固定连接的管理操作，或先暂停固定连接。")
+            if op in ("public", "connect") and self.spec.fixed:
+                fixed = self.hub.fixed.info(self)
+                if fixed["policy"] != "manual" and fixed["phase"] != "paused":
+                    raise UserError("此服务还保留自动恢复设置，请先暂停固定连接再使用其他公网方式。")
             if op == "autostart":
                 if type(data.get("enabled")) is not bool:
                     raise UserError("缺少启动设置。")
-                previous = self.spec.enabled
-                self.spec.enabled = data["enabled"]
-                try:
-                    self.hub.store.save()
-                except OSError:
-                    self.spec.enabled = previous
-                    raise
+                self.hub.fixed.autostart(self, data["enabled"])
                 self.log("已更新随网关启动设置")
             elif op == "stop":
-                await self.stop()
+                try:
+                    self.hub.addresses.suspend(i for i in self.hub.addresses.affected(self.sid) if i.primary(self.sid))
+                    self.hub.fixed.suspend([self])
+                finally:
+                    await self.stop()
             elif op in ("start", "restart"):
+                generation = self.hub.fixed.generation
+                restore = op == "restart" and bool(self.fixed_link)
                 if op == "restart":
                     await self.stop()
                 await self.start()
+                if restore and generation == self.hub.fixed.generation:
+                    await self.hub.fixed.restore_one(self)
+                if op == "restart" and generation == self.hub.fixed.generation:
+                    await self.hub.addresses.restore(self.sid)
             elif op == "private":
                 self.grant = None
                 self.hub.release_tunnel()
+                self.hub.fixed.suspend([self])
                 self.log("已撤销公网授权")
             elif op == "rotate":
                 if self.workspace:
                     self.workspace.invalidate()
                 self.local_token = secrets.token_urlsafe(32)
                 self.log("已更换本机密钥")
-            elif (
-                op == "remove"
-                and (self.spec.codex or self.spec.sealed or self.workspace)
-                and self.state in ("stopped", "error")
-            ):
+            elif op == "remove":
+                # The one-click path is bound to the exact service shown at confirmation.
+                # Old callers can still remove an imported entry after stopping it first.
+                confirmed = data.get("stop_first") is True
+                if confirmed:
+                    if (type(data.get("tools_revision")) is not int or data["tools_revision"] != self.tools_revision
+                            or ("addresses_revision" in data and data["addresses_revision"] != self.hub.addresses.revision)):
+                        raise UserError("服务或固定地址已变化，请刷新后重新确认。")
+                elif not (self.spec.codex or self.spec.sealed or self.workspace or self.spec.aggregate):
+                    raise UserError("请在服务详情中确认删除。")
+                if self.state == "running" and confirmed:
+                    if self.serial.locked() or (self.workspace and (self.workspace.job or self.workspace.journal.recovery
+                                                                 or self.workspace.journal.load_failed)):
+                        raise UserError("请先等待当前操作完成并处理待恢复的修改。")
+                    await self.stop()
+                if self.state not in ("stopped", "error"):
+                    raise UserError("请先停止服务。")
                 if self.workspace:
                     journal = self.workspace.journal
                     try:
@@ -556,18 +776,28 @@ class Backend:
                         raise UserError("无法读取加密历史，不能确认是否存在未决恢复；未移除工作区。") from None
                     if journal.recovery:
                         raise UserError("存在未完成的修改，加密恢复依据仍需保留；未移除工作区。")
+                previous = self.hub.store.settings.library
+                self.hub.store.settings.library = self.hub.library.detach(self)
                 del self.hub.store.settings.servers[self.sid]
                 try:
-                    self.hub.store.save()
-                except OSError:
+                    self.hub.addresses.save_without("workspaces" if self.workspace else "services", self.sid)
+                except Exception:
+                    self.hub.store.settings.library = previous
                     self.hub.store.settings.servers[self.sid] = self.spec
                     raise
+                self.hub.fixed.revoke_auto([self])
                 del self.hub.backends[self.sid]
+                self.hub.library.revision += 1
                 if self.workspace:
                     self.workspace.journal.path.unlink(missing_ok=True)
-                self.log("已移除导入服务")
+                self.log("已移除工作区" if self.workspace else "已移除服务")
             elif self.state != "running" and not (self.workspace and op == "history-preview"):
                 raise UserError("请先启动服务。")
+            elif self.calls and op == "call-list":
+                return self.calls.snapshot()
+            elif self.calls and op == "call-clear":
+                self.calls.clear(data.get("revision"))
+                return {}
             elif self.workspace and op in ("command-list", "command-detail", "command-clear"):
                 commands = self.workspace.commands
                 if op == "command-list":
@@ -607,10 +837,21 @@ class Backend:
                 except OSError:
                     self.spec.adapter = previous
                     raise
+                if previous != adapter:
+                    self.tools_revision += 1
+                    self.hub.addresses.revoke(self.hub.addresses.affected(self.sid))
+                    self.hub.fixed.revoke_auto([self, *self.hub.library.consumers(self)])
+                self.hub.library.source_changed(self)
                 self.log("已启用学习通模式" if adapter == "xuexitong" else "已恢复标准模式")
             elif op == "draft-preview" and self.workspace:
                 return await self.draft_preview(data.get("nonce"))
             elif op == "tools":
+                if "tools_revision" in data and (
+                    self.workspace
+                    or type(data["tools_revision"]) is not int
+                    or data["tools_revision"] != self.tools_revision
+                ):
+                    raise UserError("服务或工具权限已变化，请重新核对。")
                 self.permissions(data.get("allowed"))
             elif op == "key":
                 return {"value": self.local_token}
@@ -621,6 +862,7 @@ class Backend:
                     raise UserError("自动转发正在使用，请通过面板连接。")
                 self.open_route(data)
             elif op == "workspace-link" and self.workspace_link_tools():
+                self.check_extension_revision(data)
                 mode = data.get("mode", "standard")
                 advanced = data.get("advanced", False)
                 if mode not in ("standard", "draft", "hybrid"):
@@ -635,11 +877,12 @@ class Backend:
                 if data.get("confirm") != tools or self.grant.session_link:
                     raise UserError("请核对工作区工具并先撤销已有的临时地址。")
                 key = secrets.token_urlsafe(32)
-                link = WorkspaceLink(key, tools, mode, advanced, continuous=data.get("continuous", False))
+                extra = tuple(self.extensions()) if mode == "hybrid" else ()
+                link = WorkspaceLink(key, tools, mode, advanced, continuous=data.get("continuous", False), extra=extra)
                 self.grant.workspace_link = link
-                self.log("已生成工作区临时地址，等待本机确认")
+                self.log("已生成全局网关临时地址，等待本机确认" if self.spec.aggregate else "已生成工作区临时地址，等待本机确认")
                 return {"value": f"{self.hub.base}/session/{key}", "nonce": link.nonce}
-            elif op in ("workspace-approve", "workspace-revoke") and self.workspace and self.grant:
+            elif op in ("workspace-approve", "workspace-revoke") and (self.workspace or self.spec.aggregate) and self.grant:
                 link = self.grant.workspace_link
                 if not link or link.nonce != data.get("nonce"):
                     raise UserError("工作区临时地址已变更或过期，请刷新。")
@@ -655,17 +898,22 @@ class Backend:
                         raise UserError("请重新核对工作区工具和草稿模式。")
                     duration = data.get("duration", WorkspaceLink.DEFAULT_MINUTES)
                     if "full_confirm" in data or "acknowledge" in data:
+                        if not self.workspace:
+                            raise UserError("全局入口不支持完整访问。")
                         self.workspace.access.activate(data.get("full_confirm"), data.get("acknowledge"),
                                                        approving=link, duration=duration)
                     else:
                         link.approve(duration)
                     validity = "直到服务停止" if link.expires is None else f"{duration} 分钟后失效"
-                    self.log(f"已允许临时访问工作区，{validity}")
+                    scope = "全局网关" if self.spec.aggregate else "工作区"
+                    self.log(f"已允许临时访问{scope}，{validity}")
                 else:
                     link.discard_draft()
                     self.grant.workspace_link = None
-                    self.workspace.prune()
-                    self.log("已撤销工作区临时地址")
+                    if self.workspace:
+                        self.workspace.vision.clear(public_only=True)
+                        self.workspace.prune()
+                    self.log("已撤销临时地址")
             elif op == "course-link" and self.course_link_available():
                 if data.get("confirm") != ["get_courses"] or self.grant.course_link:
                     raise UserError("请核对课程权限并先撤销已有的临时地址。")
@@ -703,9 +951,17 @@ class Hub:
         self.tunnel = None
         self.tray = None
         self.events = deque(maxlen=100)
+        self.library = Library(self)
+        self.fixed = FixedConnections(self)
+        self.addresses = Addresses(self)
         self.backends = {sid: Backend(self, sid) for sid in store.settings.servers}
         self.shutdown = asyncio.Event()
         self.admin_token = secrets.token_urlsafe(32)
+
+    def register(self, sid):
+        self.backends[sid] = backend = Backend(self, sid)
+        self.library.revision += 1
+        return backend
 
     def log(self, sid, event):
         self.events.appendleft({"time": datetime.now().strftime("%H:%M:%S"), "id": sid, "event": event})
@@ -716,21 +972,35 @@ class Hub:
 
     def update_tray(self):
         if self.tray:
-            self.tray.set_access(any(b.workspace and b.workspace.access.session_id for b in self.backends.values()))
+            self.tray.set_access(any(b.workspace and b.workspace.access.session_id for b in self.backends.values())
+                                 or any(r.full for r in self.addresses.active.values()))
 
     def emergency_stop(self):
         for b in self.backends.values():
             if b.workspace:
                 b.workspace.invalidate()
-        self.disconnect_all()
+        warning = self.disconnect_all(pause=True)
         self.log("gateway", "紧急停止已撤销公网及完整访问，清空申请并停止工作区任务")
+        return warning
 
-    def disconnect_all(self):
+    def disconnect_all(self, *, pause=False):
+        self.fixed.generation += 1
+        self.addresses.disconnect()
         if self.tunnel:
             self.tunnel.disconnect()
         else:
             for backend in self.backends.values():
                 backend.grant = None
+        if pause:
+            warning = None
+            for suspend, items in ((self.fixed.suspend, self.backends.values()),
+                                   (self.addresses.suspend, self.addresses.items.values())):
+                try:
+                    suspend(items)
+                except (OSError, UserError):
+                    warning = "公网已断开，但暂停设置保存失败，下次启动前请检查固定连接！"
+                    self.log("gateway", warning)
+            return warning
 
     async def close(self):
         self.disconnect_all()

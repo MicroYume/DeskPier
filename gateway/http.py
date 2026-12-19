@@ -20,7 +20,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 from .config import ADMIN, LOCAL, LOOPBACK, UserError, unique_fields
-from .runtime import SERVER_VERSION, Backend, caller, transport_receive
+from .runtime import SERVER_VERSION, caller, transport_receive
 from .workspace import add_folder, inspect_folder
 from .workspace.desktop import pick_directory
 
@@ -64,6 +64,8 @@ class Panel:
         self.hub, self.port, self.local = hub, port, local
         self.tickets = {}
         self.picker = asyncio.Lock()
+        bundle = STATIC.parents[1] / "web" / "build" / "overview.js"
+        self.overview = bundle.read_bytes() if bundle.is_file() and bundle.resolve() == bundle else None
 
     async def probe(self, backend):
         if backend.state != "running":
@@ -108,20 +110,27 @@ class Panel:
             await hub.tunnel.refresh()
             return JSONResponse({"base": hub.base})
         if op == "emergency-stop":
-            hub.emergency_stop()
-            return JSONResponse({})
+            warning = hub.emergency_stop()
+            return JSONResponse({"warning": warning} if warning else {})
         if op in ("disconnect-all", "shutdown"):
-            hub.disconnect_all()
+            warning = hub.disconnect_all(pause=op == "disconnect-all")
             if op == "shutdown":
                 hub.shutdown.set()
-            return JSONResponse({})
+            return JSONResponse({"warning": warning} if warning else {})
+        if op == "address":
+            return JSONResponse(await hub.addresses.action(data))
+        if op == "library":
+            return JSONResponse(await hub.library.update(data))
         if op == "state":
             return JSONResponse(
                 {
+                    "library": hub.library.snapshot(),
+                    "addresses": hub.addresses.snapshot(),
                     "json_import": True,
                     "workspaces": os.name == "nt",
                     "import_formats": ["mcpServers", "servers", "mcp_servers"],
                     "version": SERVER_VERSION,
+                    **({"overview": True} if self.overview else {}),
                     "tunnel": hub.tunnel.info() if hub.tunnel else None,
                     "tray": bool(hub.tray and hub.tray.available),
                     "servers": [b.info() for b in hub.backends.values()],
@@ -143,7 +152,7 @@ class Panel:
             except Exception:  # noqa: BLE001 - do not disclose Windows paths or error details
                 raise UserError("无法读取此文件夹，请选择本机普通目录。") from None
             sid = add_folder(hub.store, folder, data.get("title", ""))
-            hub.backends[sid] = Backend(hub, sid)
+            hub.register(sid)
             hub.log(sid, "已添加只读工作区")
             await hub.backends[sid].action("start", {})
             return JSONResponse({"id": sid})
@@ -156,7 +165,7 @@ class Panel:
                 sid = hub.store.add_json(data.get("text"), data.get("key"))
             else:
                 sid = hub.store.add(data.get("key"), data.get("fingerprint"))
-            hub.backends[sid] = Backend(hub, sid)
+            hub.register(sid)
             hub.log(sid, "导入配置，等待启动")
             return JSONResponse({"id": sid})
         backend = hub.backends.get(data.get("id"))
@@ -171,6 +180,8 @@ class Panel:
         path = scope["path"]
         if not local_request(request, self.port):
             response = Response(status_code=403)
+        elif self.overview and path == "/overview.js" and request.method == "GET":
+            response = Response(self.overview, media_type="text/javascript")
         elif path in FILES and request.method == "GET":
             filename, mime = FILES[path]
             response = Response((STATIC / filename).read_bytes(), media_type=mime)
@@ -199,7 +210,7 @@ def auth_route(path, backends):
         match = re.fullmatch(pattern, path)
         if match:
             backend = backends.get(match[1])
-            return (backend.grant if backend else None), action or match[2]
+            return (backend.grant if backend and not backend.fixed_link else None), action or match[2]
     # A root discovery fallback is unambiguous only when a single service is public.
     grants = [b.grant for b in backends.values() if b.grant]
     # A session URL is a second resource with no OAuth discovery at the root.
@@ -375,6 +386,11 @@ class Transport:
                 match = None
         else:
             match = None
+        route = None
+        if not match and not scope.get('query_string'):
+            named = re.fullmatch(r'/([a-z][a-z0-9-]{0,31})/([a-zA-Z0-9_-]{43})', scope['path'])
+            if named:
+                route = self.hub.addresses.lookup(*named.groups())
         if match and not link.active:
             receive, probe_label = passive_probe(request, receive)
             original_send = send
@@ -390,7 +406,8 @@ class Transport:
                         label = None
                     if label is not None:
                         try:
-                            b.log(f"临时入口 {label} {message['status']}")
+                            prefix = "固定入口" if getattr(link, "fixed", False) else "临时入口"
+                            b.log(f"{prefix} {label} {message['status']}")
                         except Exception:  # noqa: BLE001 - diagnostics must never affect transport
                             pass
                         try:
@@ -401,7 +418,7 @@ class Transport:
                 await original_send(message)
 
             send = observed_send
-        if not match:
+        if not match and not route:
             response = Response(status_code=404, headers=HEADERS)
         elif "authorization" in request.headers or request.headers.getlist("origin") not in (
             [],
@@ -427,12 +444,13 @@ class Transport:
                     }
                 await send(message)
 
-            guard = caller.set((True, link))
+            guard = caller.set((True, route or link))
             stream = transport_receive.set(receive)
             try:
                 # Strip the capability before handing off to the SDK.
                 clean = {**scope, "path": "/session", "raw_path": b"/session"}
-                return await b.mcp.handle_request(clean, receive, no_store)
+                target = route or b.mcp
+                return await target.handle_request(clean, receive, no_store)
             finally:
                 transport_receive.reset(stream)
                 caller.reset(guard)
@@ -503,13 +521,25 @@ class Transport:
         elif not local_request(request, self.port):
             return await Response(status_code=403)(scope, receive, send)
         path = scope["path"]
-        if self.public and path.startswith("/session/"):
+        if self.public and path.startswith("/vision-probe/"):
+            # Only the synthetic trial issues these single-use URLs. No filesystem or capture fallback.
+            if (request.method in ("GET", "HEAD") and not scope.get("query_string")
+                    and re.fullmatch(r"/vision-probe/[A-Za-z0-9_-]{43}\.png", path)):
+                for backend in self.hub.backends.values():
+                    if backend.workspace:
+                        png = backend.workspace.vision.fetch(base + path, request.method)
+                        if png is not None:
+                            return await Response(png, media_type="image/png", headers=HEADERS)(scope, receive, send)
+            return await Response(status_code=404, headers=HEADERS)(scope, receive, send)
+        if self.public and (path.startswith("/session/") or (
+                not path.startswith(("/mcp/", "/oauth/")) and
+                re.fullmatch(r"/[a-z][a-z0-9-]{0,31}/[a-zA-Z0-9_-]{43}", path))):
             return await self.temporary_session(request, scope, receive, send)
         match = re.fullmatch("/mcp/([^/]+)", path)
         if self.public and not match:
             return await self.oauth_app(scope, receive, send)
         if self.public:
-            b = next((b for b in self.hub.backends.values() if b.public_id == match[1]), None)
+            b = next((b for b in self.hub.backends.values() if b.public_id == match[1] and not b.fixed_link), None)
         else:
             b = match and self.hub.backends.get(match[1])
         token = bearer(request)

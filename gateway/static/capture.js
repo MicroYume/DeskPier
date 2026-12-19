@@ -1,4 +1,4 @@
-/* One user-initiated, single-frame workspace capture. Never share it automatically. */
+/* Browser-selected sources only. The caller owns any long-lived capture session. */
 (() => {
   'use strict';
 
@@ -15,13 +15,14 @@
     return Math.floor(encoded.length * 3 / 4) - padding;
   }
 
-  function render(frame) {
+  function render(frame, preview) {
     const width = frame?.videoWidth || frame?.width;
     const height = frame?.videoHeight || frame?.height;
     if (!width || !height) throw new Error(ERROR);
     const canvas = document.createElement('canvas');
     try {
-      let scale = Math.min(1, WIDTH_LIMIT / width, HEIGHT_LIMIT / height);
+      const maxBytes = preview ? 128 * 1024 : BINARY_LIMIT;
+      let scale = Math.min(1, (preview ? 512 : WIDTH_LIMIT) / width, (preview ? 384 : HEIGHT_LIMIT) / height);
       for (let attempt = 0; attempt < 24; attempt += 1) {
         canvas.width = Math.max(1, Math.round(width * scale));
         canvas.height = Math.max(1, Math.round(height * scale));
@@ -30,7 +31,7 @@
         context.drawImage(frame, 0, 0, canvas.width, canvas.height);
         const value = canvas.toDataURL('image/png');
         if (!value.startsWith(PREFIX)) throw new Error(ERROR);
-        if (pngBytes(value) <= BINARY_LIMIT) return value;
+        if (pngBytes(value) <= maxBytes) return value;
         scale *= 0.75;
       }
       throw new Error(ERROR);
@@ -40,13 +41,13 @@
     }
   }
 
-  window.captureWorkspaceFrame = function captureWorkspaceFrame(signal) {
+  function captureFrame(signal, source, preview = false) {
     if (signal?.aborted) return Promise.reject(new Error(ERROR));
 
     let choice;
     try {
       // This call must stay in the click's synchronous stack to preserve user activation.
-      choice = navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      choice = source || navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
     } catch {
       return Promise.reject(new Error(ERROR));
     }
@@ -60,7 +61,7 @@
     let timer = null;
 
     function stopTracks() {
-      if (!stream) return;
+      if (!stream || source) return;
       const current = stream;
       stream = null;
       try {
@@ -151,7 +152,7 @@
     return new Promise((resolve, reject) => {
       cancelled = () => fail(reject);
       if (signal) signal.addEventListener('abort', cancelled, { once: true });
-      timer = window.setTimeout(() => fail(reject), TIMEOUT);
+      timer = window.setTimeout(() => fail(reject), source ? 8000 : TIMEOUT);
 
       Promise.resolve(choice).then((selected) => {
         stream = selected;
@@ -176,12 +177,46 @@
         }
         frame = captured;
         try {
-          const value = render(captured);
+          const value = render(captured, preview);
           succeed(resolve, value);
         } catch {
           fail(reject);
         }
       }, () => fail(reject));
     });
+  }
+
+  window.captureWorkspaceFrame = (signal) => captureFrame(signal);
+
+  window.openWorkspaceShare = async (signal, onEnded) => {
+    if (signal.aborted) throw new Error(ERROR);
+    // Do not retry a cancelled picker or silently widen the selected surface.
+    const source = await navigator.mediaDevices.getDisplayMedia({
+      video: true, audio: false, monitorTypeSurfaces: 'exclude',
+      selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude',
+    });
+    const [track] = source.getVideoTracks();
+    function stop() {
+      signal.removeEventListener('abort', stop);
+      track?.removeEventListener('ended', onEnded);
+      for (const t of source.getTracks()) t.stop();
+    }
+    function checkSource() {
+      const surface = track?.getSettings().displaySurface;
+      if (signal.aborted || source.getTracks().length !== 1 || track?.readyState !== 'live' ||
+          !['window', 'browser'].includes(surface)) {
+        stop();
+        throw new Error(ERROR);
+      }
+    }
+    checkSource();
+    signal.addEventListener('abort', stop, { once: true });
+    track.addEventListener('ended', onEnded, { once: true });
+    return async (preview = false) => {
+      checkSource();
+      const image = await captureFrame(signal, source, preview);
+      checkSource();
+      return image;
+    };
   };
 })();

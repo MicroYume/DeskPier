@@ -1,0 +1,301 @@
+/* Service header quick lifecycle controls, collapsible tool disclosures,
+ * and injected section slot layout. Imported by web/src/style.css.
+ */
+
+button.action.dp-svc-remove {
+  color: #ac293b;
+  border-color: #efd0d5;
+}
+
+button.action.dp-svc-remove:hover:not(:disabled) {
+  color: #921f2f;
+  background: #fff1f2;
+  border-color: #df9aa3;
+}
+
+.dp-svc-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.dp-svc-head--open,
+.dp-svc-head:hover {
+  background: #f4f8ff;
+}
+
+.dp-svc-head > .grid.row {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+
+.dp-svc-head--quick > .grid.row {
+  padding-right: 10px;
+}
+
+.dp-svc-quick {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+  padding: 6px 18px 6px 4px;
+}
+
+.dp-svc-quick-btn.action {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.dp-svc-quick-btn--start.action {
+  background: #eef4ff;
+  border-color: #9cb8ea;
+  color: #174cad;
+}
+
+.dp-svc-quick-btn--start.action:hover:not(:disabled) {
+  background: #e2ecff;
+  border-color: #6b93e0;
+  color: #113e96;
+}
+
+.dp-svc-sections {
+  min-width: 0;
+}
+
+.dp-svc-sections:empty {
+  display: none;
+}
+
+.workspace-detail > .dp-svc-sections {
+  padding: 13px 0;
+  border-top: 1px solid #e2eaf4;
+}
+
+.workspace-block.dp-svc-review-first {
+  border-top: 0;
+}
+
+.workspace-block.dp-svc-ws-fold-block {
+  padding: 0;
+}
+
+.workspace-block.dp-svc-summary-block {
+  padding: 10px 0;
+}
+
+.workspace-block.dp-svc-summary-block .workspace-summary {
+  margin: 0;
+}
+
+.dp-svc-fold {
+  min-width: 0;
+  border: 1px solid #d8e4f3;
+  border-radius: 9px;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.dp-svc-fold--plain {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.dp-svc-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  min-height: 38px;
+  padding: 8px 12px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  color: #203b64;
+}
+
+.dp-svc-fold--plain > .dp-svc-fold-summary {
+  padding: 11px 0;
+}
+
+.dp-svc-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.dp-svc-fold-summary:hover {
+  background: #f6f9ff;
+}
+
+.dp-svc-fold--plain > .dp-svc-fold-summary:hover {
+  background: transparent;
+  color: var(--blue, #2358d7);
+}
+
+.dp-svc-fold-summary:focus-visible {
+  outline: 2px solid var(--blue, #2358d7);
+  outline-offset: -2px;
+}
+
+.dp-svc-fold-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: inherit;
+  min-width: 0;
+}
+
+.dp-svc-fold--plain .dp-svc-fold-title {
+  font-size: 14px;
+}
+
+.dp-svc-fold-count {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted, #576986);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.dp-svc-fold-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--muted, #576986);
+  flex-shrink: 0;
+}
+
+.dp-svc-fold[open] > .dp-svc-fold-summary .dp-svc-fold-chevron {
+  transform: rotate(180deg);
+  color: var(--blue, #2358d7);
+}
+
+.dp-svc-fold-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid #e5ebf3;
+}
+
+.dp-svc-fold--plain > .dp-svc-fold-body {
+  padding: 2px 0 13px;
+  border-top: 0;
+}
+
+.dp-svc-scroll {
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.dp-svc-code-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dp-svc-code-list > code {
+  margin: 0;
+  border: 1px solid #dce6f4;
+  background: #f8fbff;
+}
+
+.dp-svc-fold-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted, #576986);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dp-svc-fold-chevron {
+    transition: transform 150ms ease, color 150ms ease;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dp-svc-fold-chevron {
+    transition: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .dp-svc-quick { padding-right: 12px; }
+}
+
+/* The table heading and each row reserve the same space, even with one or no actions. */
+@media (min-width: 861px) {
+  .table { --quick-space: 124px; }
+  .table .grid.th { padding-right: calc(var(--quick-space) + 10px); }
+  .dp-svc-head > .grid.row { flex: 1 1 0; padding-right: 10px; }
+  .dp-svc-head:not(.dp-svc-head--quick)::after { content: ''; flex: none; }
+  .dp-svc-quick, .dp-svc-head:not(.dp-svc-head--quick)::after { width: var(--quick-space); }
+}
+
+@media (min-width: 861px) and (max-width: 1120px) {
+  .table .grid.th, .dp-svc-head > .grid.row {
+    grid-template-columns: minmax(130px, 2fr) minmax(65px, 1fr) minmax(60px, .8fr) minmax(95px, 1fr) minmax(90px, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .dp-svc-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .dp-svc-head > .grid.row,
+  .dp-svc-head--quick > .grid.row {
+    width: 100%;
+    padding-right: 15px;
+  }
+
+  .dp-svc-quick {
+    justify-content: flex-start;
+    padding: 0 15px 10px 65px;
+  }
+}
+
+@media (max-width: 710px) {
+  .dp-svc-head > .grid.row,
+  .dp-svc-head--quick > .grid.row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 13px;
+  }
+
+  .dp-svc-quick {
+    padding: 0 13px 11px;
+  }
+}
+
+@media (max-width: 445px) {
+  .dp-svc-quick-btn.action {
+    min-height: 36px;
+    padding: 6px 11px;
+  }
+
+  .dp-svc-fold-summary {
+    flex-wrap: wrap;
+    padding: 9px 10px;
+  }
+
+  .dp-svc-fold--plain > .dp-svc-fold-summary {
+    padding: 11px 0;
+  }
+
+  .dp-svc-fold-body {
+    padding: 9px 10px 11px;
+  }
+
+  .dp-svc-fold--plain > .dp-svc-fold-body {
+    padding: 2px 0 12px;
+  }
+}
+
+@media (forced-colors: active) {
+  .dp-svc-fold-summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

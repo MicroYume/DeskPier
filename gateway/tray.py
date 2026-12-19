@@ -45,7 +45,10 @@ class Tray:
         elif choice == EMERGENCY:
             self.hub.emergency_stop()
         elif choice in (DISCONNECT, QUIT):
-            self.hub.disconnect_all()
+            if choice == DISCONNECT:
+                self.hub.disconnect_all(pause=True)
+            else:
+                self.hub.disconnect_all()
             if choice == QUIT:
                 self.hub.shutdown.set()
 

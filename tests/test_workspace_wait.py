@@ -1,6 +1,7 @@
 """Black-box approval waiting over isolated random loopback listeners."""
 
 import asyncio
+import base64
 import json
 import threading
 from unittest.mock import patch
@@ -271,6 +272,40 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.access.mode, "ask")
         self.assertIsNone(ws.access.session_id)
 
+    async def test_image_approval_short_polls_reuse_id(self):
+        from gateway.workspace import WAIT_SECONDS
+        self.assertGreaterEqual(WAIT_SECONDS, 10)
+        self.assertLessEqual(WAIT_SECONDS, 15)
+        _, url = await self.issue_continuous(["request_image"])
+        with patch("gateway.workspace.WAIT_SECONDS", .08):
+            first = await self.call_at(url, "request_image")
+            key = first["request_id"]
+            for _ in range(3):
+                reply = await self.call_at(url, "request_status", request_id=key)
+                self.assertEqual((reply["status"], reply["request_id"]), ("pending", key))
+                self.assertEqual(list(self.backend.workspace.pending), [key])
+        await self.api("reject", request_id=key)
+        self.assertEqual((await self.call_at(url, "request_status", request_id=key))["status"], "rejected")
+
+    async def test_command_unicode_limits_and_specific_failures(self):
+        issued, url = await self.issue_continuous(["request_shell"])
+        await self.elevate(issued)
+        command = "#" + "界" * 3100 + "\r\n\tWrite-Output '中文'"
+        result = await self.call_at(url, "request_shell", command=command)
+        self.assertEqual(result.get("output", "").strip(), "中文", result)
+        limit = next(t for t in await self.list_at(url) if t["name"] == "request_shell")["inputSchema"]["properties"]["command"]["maxLength"]
+        self.assertEqual(limit, 8192)
+        script = "Write-Output 'OK' #"
+        result = await self.call_at(url, "request_shell", command=script.ljust(limit, "界"))
+        self.assertEqual(result.get("output", "").strip(), "OK", result)
+        for invalid, reason in [("敏" * (limit + 1), "8193"), ("PRIVATE\rXYZ", "U+000D"), ("PRIVATE\u200b", "U+200B")]:
+            error = (await self.call_at(url, "request_shell", command=invalid))["error"]
+            self.assertIn(reason, error)
+            self.assertIn(str(limit), error)
+            self.assertNotIn("PRIVATE", error)
+            self.assertNotIn("敏", error)
+        self.assertFalse(self.backend.workspace.pending)
+
     async def test_image_still_requires_selection_and_is_consumed_once(self):
         issued, url = await self.issue_continuous(["request_image", "request_shell"])
         await self.elevate(issued)
@@ -281,6 +316,614 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
         response = await asyncio.wait_for(task, 3)
         self.assertEqual(response["content"][1]["type"], "image")
         self.assertEqual((await self.call_at(url, "request_status", request_id=key))["status"], "consumed")
+
+    async def screen_setup(self, *, mode="standard"):
+        tools = ["read_text", "request_shell", "request_screenshot", "request_image"]
+        if mode == "hybrid":
+            tools.extend(["edit_text", "write_text"])
+        issued, url = await self.issue_continuous(tools, mode=mode)
+        session = await self.elevate(issued)
+        return url, dict(nonce=issued["nonce"], session_id=session["session_id"], acknowledge=True)
+
+    def request_frame(self, url, **arguments):
+        return asyncio.create_task(self.rpc("tools/call", {"name": "request_screenshot", "arguments": arguments}, url=url))
+
+    async def claim_frame(self, share):
+        return (await asyncio.wait_for(self.api("screen-next", **share), 3))["request_id"]
+
+    async def test_screen_live_fresh_frames_direct_no_cache_or_other_client(self):
+        url, settings = await self.screen_setup(mode="hybrid")
+        ws = self.backend.workspace
+        share = await self.api("screen-start", **settings)
+        public_list = await self.list_at(url)
+        self.assertIn("无需逐张审批", next(t for t in public_list if t["name"] == "request_screenshot")["description"])
+        self.assertNotIn(share["share_id"], str(public_list))
+        self.assertIn("error", await self.call_at(url, "request_screenshot", path="outside"))
+        local = await self.rpc("tools/call", {"name": "request_screenshot", "arguments": {}}, local=True)
+        approval = json.loads(local["content"][0]["text"])
+        self.assertEqual(approval["status"], "pending")
+        await self.api("reject", request_id=approval["request_id"])
+        old_results = dict(ws.results)
+        previous_key = None
+        for number in (1, 2):
+            task = self.request_frame(url)
+            key = await self.claim_frame(share)
+            self.assertNotEqual(previous_key, key)
+            self.assertFalse(ws.pending)
+            self.assertEqual((await self.call_at(url, "read_text", path="hello.txt"))["text"], "hello\r\n")
+            self.assertIn("error", await self.call_at(url, "request_screenshot"))
+            width = 220 + number
+            raw = b"".join(b"\x00" + os.urandom(4 * width) for _ in range(110))
+            clean = make_png(width, 110, raw=raw)
+            image = image_url(make_png(width, 110, raw=raw, after=((b"tEXt", b"PRIVATE_META"),)))
+            self.assertGreater(len(image), 65536)  # Exercise the panel's separate image body limit.
+            stale = await self.api("screen-frame", **share, request_id=previous_key, image=image)
+            self.assertFalse(stale["accepted"])
+            self.assertTrue((await self.api("screen-frame", **share, request_id=key, image=image))["accepted"])
+            response = await asyncio.wait_for(task, 3)
+            self.assertEqual([block["type"] for block in response["content"]], ["image", "text"])
+            picture, text = response["content"]
+            self.assertEqual(json.loads(text["text"]), {"status": "completed", "width": width, "height": 110})
+            self.assertEqual(picture["mimeType"], "image/png")
+            self.assertEqual(base64.b64decode(picture["data"]), clean)
+            self.assertFalse((await self.api("screen-frame", **share, request_id=key, image=image))["accepted"])
+            state = await self.api("state")
+            snapshot = next(b for b in state["servers"] if b["id"] == self.sid)["workspace"]
+            self.assertEqual(snapshot["screen_share"], {"id": share["share_id"], "count": number})
+            self.assertNotIn(key, str(state))
+            self.assertNotIn(picture["data"][:120], str(state))
+            self.assertIsNone(ws.shared_image)
+            self.assertIsNone(ws.screen.pending)
+            self.assertEqual(ws.results, old_results)
+            previous_key = key
+        async with self.waiting_call(url, "request_image") as (manual, key):
+            await self.api("reject", request_id=key)
+            self.assertEqual((await manual)["status"], "rejected")
+        await self.api("screen-stop", **share)
+        async with self.waiting_call(url, "request_screenshot") as (manual, key):
+            await self.api("reject", request_id=key)
+            self.assertEqual((await manual)["status"], "rejected")
+
+    async def test_screen_first_block_full_size_pure_png_and_format_scope(self):
+        url, settings = await self.screen_setup(mode="hybrid")
+        listing = next(t for t in await self.list_at(url) if t["name"] == "request_screenshot")
+        self.assertEqual(listing["inputSchema"]["required"], [])
+        self.assertCountEqual(listing["inputSchema"]["properties"]["format"]["enum"], ["image", "preview", "ocr"])
+        local = (await self.rpc("tools/list", local=True))["tools"]
+        self.assertEqual(next(t for t in local if t["name"] == "request_screenshot")["inputSchema"]["properties"], {})
+        self.assertIn("error", await self.call_at(url, "request_screenshot", format="ocr"))
+        self.assertFalse(self.backend.workspace.pending)
+        share = await self.api("screen-start", **settings)
+        for args in ({"format": 1}, {"format": "url"}, {"format": "ocr", "path": "secret"}):
+            self.assertIn("error", await self.call_at(url, "request_screenshot", **args))
+        other = await self.rpc("tools/call", {"name": "request_screenshot", "arguments": {"format": "ocr"}}, local=True)
+        self.assertTrue(other["isError"])
+        self.assertFalse(self.backend.workspace.pending)
+        self.assertIsNone(self.backend.workspace.screen.pending)
+        # A first-block-only reader must get the PNG, even at video-window size.
+        width, height = 1600, 717
+        raw = b"".join(b"\x00" + (os.urandom(4 * width) if y % 4 == 0 else b"\xff" * (4 * width))
+                       for y in range(height))
+        full = make_png(width, height, raw=raw)
+        self.assertGreater(len(full), 1024 * 1024)
+        for args in ({}, {"format": "image"}, {"format": "preview"}):
+            task = self.request_frame(url, **args)
+            claim = await asyncio.wait_for(self.api("screen-next", **share), 3)
+            small = args.get("format") == "preview"
+            self.assertEqual(claim.get("preview", False), small)
+            png = make_png(120, 60) if small else full
+            await self.api("screen-frame", **share, request_id=claim["request_id"], image=image_url(png))
+            response = await asyncio.wait_for(task, 4)
+            self.assertFalse(response.get("isError"))
+            self.assertNotIn("structuredContent", response)
+            self.assertEqual([b["type"] for b in response["content"]], ["image"] if args else ["image", "text"])
+            first = response["content"][0]
+            self.assertEqual(set(first), {"type", "data", "mimeType"})
+            self.assertEqual(first["mimeType"], "image/png")
+            self.assertTrue(base64.b64decode(first["data"], validate=True) == png)
+        self.assertEqual(self.backend.workspace.screen.count, 3)
+
+    async def test_attachment_only_for_successful_default_screenshot_with_local_opt_in(self):
+        url, settings = await self.screen_setup()
+        share = await self.api("screen-start", **settings)
+        self.assertEqual(await self.api("screen-check", **share), {})
+        for fmt, attach in [(None, False), ("ocr", True), ("image", True), ("preview", True), (None, True)]:
+            with patch("gateway.workspace.screen.read_ocr", return_value="text"):
+                task = self.request_frame(url, **({"format": fmt} if fmt else {}))
+                key = await self.claim_frame(share)
+                reply = await self.api("screen-frame", **share, request_id=key, image=image_url(make_png()),
+                                       attachment=attach)
+                self.assertTrue(reply["accepted"])
+                result = await asyncio.wait_for(task, 3)
+                self.assertFalse(result.get("isError"))
+                if attach and not fmt:
+                    self.assertEqual(reply.get("attachment"), result["content"][0]["data"])
+                else:
+                    self.assertNotIn("attachment", reply)
+                late = await self.api("screen-frame", **share, request_id=key, image=image_url(make_png()), attachment=True)
+                self.assertEqual(late, {"accepted": False})
+        await self.api("screen-stop", **share)
+        await self.api("screen-check", **share, status=409)
+
+    async def test_screen_ocr_text_only_and_revoke_mid_recognition(self):
+        url, settings = await self.screen_setup()
+        share = await self.api("screen-start", **settings)
+        ws = self.backend.workspace
+        clean = make_png()
+        secret = "PRIVATE_CAPTION"
+        entered, release = threading.Event(), threading.Event()
+
+        def recognize(data):
+            self.assertEqual(base64.b64decode(data, validate=True), clean)
+            entered.set()
+            release.wait(4)
+            return secret
+
+        with patch("gateway.workspace.screen.read_ocr", recognize):
+            for stop in (False, True):
+                entered.clear()
+                release.clear()
+                task = self.request_frame(url, format="ocr")
+                key = await self.claim_frame(share)
+                png = make_png(after=((b"tEXt", b"PRIVATE_META"),))
+                await self.api("screen-frame", **share, request_id=key, image=image_url(png))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    self.assertIn("error", await self.call_at(url, "request_screenshot"))
+                    if stop:
+                        await self.api("screen-stop", **share)
+                finally:
+                    release.set()
+                response = await asyncio.wait_for(task, 3)
+                self.assertEqual([b["type"] for b in response["content"]], ["text"])
+                self.assertNotIn("PRIVATE_META", str(response))
+                if stop:
+                    self.assertTrue(response["isError"])
+                    self.assertNotIn(secret, str(response))
+                else:
+                    text = json.loads(response["content"][0]["text"])
+                    self.assertEqual((text["status"], text["ocr_text"]), ("completed", secret))
+                    self.assertNotIn("data", text)
+                self.assertNotIn(secret, str(await self.api("state")))
+                self.assertFalse(ws.results)
+
+    async def test_ocr_removes_only_visual_noise(self):
+        from gateway.workspace.ocr import clean_lines
+        self.assertEqual(clean_lines("一 键 打 通\n本 机 直 连 Gemini\n《 ℃ ℃\n〔 囗\n中\n1080p\nC++\n0\n"),
+                         "一键打通\n本机直连 Gemini\n中\n1080p\nC++\n0")
+
+    async def test_screen_manual_continuous_returns_png_first_then_consumed(self):
+        _, url = await self.issue_continuous(["request_screenshot"])
+        task = self.request_frame(url)
+        key = await self.pending_id(task, "request_screenshot")
+        review = await self.api("review", request_id=key)
+        await self.api("approve-image", request_id=key, confirm=review["confirm"], image=image_url(make_png()))
+        response = await asyncio.wait_for(task, 3)
+        self.assertEqual([b["type"] for b in response["content"]], ["image", "text"])
+        self.assertEqual(base64.b64decode(response["content"][0]["data"], validate=True), make_png())
+        self.assertEqual((await self.call_at(url, "request_status", request_id=key))["status"], "consumed")
+
+    async def test_screen_ocr_timeout_truncation_blank_and_stale_preview(self):
+        import subprocess
+        from gateway.workspace.ocr import OCR_ERROR, OCR_LIMIT
+
+        url, settings = await self.screen_setup()
+        share = await self.api("screen-start", **settings)
+        ws = self.backend.workspace
+
+        async def capture(fmt, png):
+            task = self.request_frame(url, format=fmt)
+            key = await self.claim_frame(share)
+            await self.api("screen-frame", **share, request_id=key, image=image_url(png))
+            reply = await asyncio.wait_for(task, 3)
+            self.assertIsNone(ws.screen.pending)
+            self.assertEqual([b["type"] for b in reply["content"]], ["text"])
+            return reply
+
+        # An outdated panel might return an unscaled frame. Do not send a large
+        # response to a caller that explicitly requested a small one.
+        stale = await capture("preview", make_png(513, 20))
+        self.assertTrue(stale["isError"])
+        marker = "PRIVATE_OCR_DATA"
+        with patch("gateway.workspace.ocr.subprocess.run", side_effect=subprocess.TimeoutExpired(marker, 6)) as run:
+            reply = await capture("ocr", make_png())
+            self.assertTrue(reply["isError"])
+            self.assertIn(OCR_ERROR, reply["content"][0]["text"])
+            self.assertNotIn(marker, str(reply))
+            args, kwargs = run.call_args
+            self.assertTrue(kwargs["timeout"] <= 6)
+            self.assertEqual(base64.b64decode(kwargs["input"], validate=True), make_png())
+            self.assertNotIn(kwargs["input"].decode("ascii"), str((args, kwargs["env"])))
+        for sample in ("", "文" * OCR_LIMIT + marker):
+            with patch("gateway.workspace.screen.read_ocr", return_value=sample):
+                reply = await capture("ocr", make_png())
+                content = json.loads(reply["content"][0]["text"])
+                self.assertEqual(content["ocr_text"], sample[:OCR_LIMIT])
+                self.assertEqual(content["truncated"], len(sample) > OCR_LIMIT)
+                self.assertNotIn(marker, str(reply))
+        self.assertFalse(ws.results)
+        self.assertNotIn(marker, str(await self.api("state")))
+
+    async def test_screen_resume_after_the_picker_outlasts_the_first_call(self):
+        url, settings = await self.screen_setup()
+        with patch("gateway.workspace.WAIT_SECONDS", .1):
+            pending = await self.call_at(url, "request_screenshot")
+        self.assertEqual(pending["status"], "pending")
+        key = pending["request_id"]
+        share = await self.api("screen-start", **settings)
+        self.assertIsNone(self.backend.workspace.screen.pending)
+        resume = asyncio.create_task(self.rpc("tools/call", {
+            "name": "request_status", "arguments": {"request_id": key},
+        }, url=url))
+        frame = await self.claim_frame(share)
+        await self.api("screen-frame", **share, request_id=frame, image=image_url(make_png()))
+        response = await asyncio.wait_for(resume, 3)
+        self.assertEqual(response["content"][0]["type"], "image")
+        self.assertNotIn(key, self.backend.workspace.pending)
+        self.assertIn("error", await self.call_at(url, "request_status", request_id=key))
+        self.assertIsNone(self.backend.workspace.screen.pending)
+
+    async def test_screen_requires_tool_full_session_and_explicit_source(self):
+        issued, _ = await self.issue_continuous(["request_shell"])
+        session = await self.elevate(issued)
+        await self.api("screen-start", nonce=issued["nonce"], session_id=session["session_id"], acknowledge=True, status=409)
+        await self.api("workspace-revoke", nonce=issued["nonce"])
+        url, settings = await self.screen_setup()
+        for invalid in ({"nonce": "old"}, {"session_id": "old"}, {"acknowledge": 1}):
+            await self.api("screen-start", status=409, **{**settings, **invalid})
+        share = await self.api("screen-start", **settings)
+        await self.api("screen-start", **settings, status=409)
+        await self.api("screen-stop", **share)
+        current = await self.api("screen-start", **settings)
+        self.assertNotEqual(share, current)
+        for operation in ("screen-stop", "screen-next", "screen-frame", "screen-check"):
+            await self.api(operation, status=409, **share)
+        task = self.request_frame(url)
+        key = await self.claim_frame(current)
+        await self.api("review-mode", mode="auto", session_id=settings["session_id"])
+        self.assertTrue((await asyncio.wait_for(task, 3))["isError"])
+        await self.api("screen-frame", **current, request_id=key, image=image_url(make_png()), status=409)
+        await self.api("screen-start", status=409, **settings)
+        self.assertIsNone(self.backend.workspace.screen)
+
+    async def test_screen_disconnect_timeout_lease_and_revoke_while_validating(self):
+        url, settings = await self.screen_setup()
+        ws = self.backend.workspace
+        with patch("gateway.workspace.screen.LEASE", .25):
+            share = await self.api("screen-start", **settings)
+            self.assertTrue((await asyncio.wait_for(self.request_frame(url), 3))["isError"])
+            self.assertIsNone(ws.screen)
+        share = await self.api("screen-start", **settings)
+        with patch("gateway.workspace.screen.FRAME_TIMEOUT", .2):
+            self.assertTrue((await asyncio.wait_for(self.request_frame(url), 3))["isError"])
+            self.assertIsNone(ws.screen.pending)
+        task = self.request_frame(url)
+        key = await self.claim_frame(share)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        async with asyncio.timeout(3):
+            while ws.screen.pending:
+                await asyncio.sleep(.02)
+        self.assertFalse((await self.api("screen-frame", **share, request_id=key, image=image_url(make_png())))["accepted"])
+        from gateway.workspace.image import validate_png
+        inside, release = threading.Event(), threading.Event()
+
+        def slow(value):
+            inside.set()
+            release.wait(3)
+            return validate_png(value)
+
+        task = self.request_frame(url)
+        key = await self.claim_frame(share)
+        with patch("gateway.workspace.screen.validate_png", slow):
+            upload = asyncio.create_task(self.api("screen-frame", **share, request_id=key, image=image_url(make_png()), attachment=True, status=409))
+            try:
+                self.assertTrue(await asyncio.to_thread(inside.wait, 2))
+                await self.api("workspace-revoke", nonce=settings["nonce"])
+            finally:
+                release.set()
+            await asyncio.wait_for(upload, 3)
+        response = await asyncio.wait_for(task, 3)
+        self.assertTrue(response["isError"])
+        self.assertFalse(any(block["type"] == "image" for block in response["content"]))
+        self.assertIsNone(ws.screen)
+
+    async def test_screen_bad_frame_and_expired_link_never_publish(self):
+        url, settings = await self.screen_setup()
+        for expire in (False, True):
+            share = await self.api("screen-start", **settings)
+            task = self.request_frame(url)
+            key = await self.claim_frame(share)
+            if expire:
+                self.backend.grant.workspace_link.expires = 0
+            await self.api("screen-frame", **share, request_id=key, image=image_url(make_png()) if expire else "bad", status=409)
+            self.assertTrue((await asyncio.wait_for(task, 3))["isError"])
+            self.assertIsNone(self.backend.workspace.screen)
+
+    @unittest.skipUnless(os.getenv("GATEWAY_EDGE_TEST") == "1", "Optional Edge + Playwright test")
+    async def test_edge_extension_attaches_same_pixels_only_to_confirmed_chat(self):
+        from pathlib import Path
+        import tempfile
+        from playwright.async_api import async_playwright, expect
+
+        # Playwright cannot click a browser toolbar. Only the throwaway copy has
+        # two test host grants, replacing activeTab, and a randomized panel port.
+        source = Path(__file__).resolve().parents[1] / "extension"
+        manifest = json.loads((source / "manifest.json").read_text("utf-8"))
+        self.assertEqual(set(manifest["permissions"]), {"activeTab", "scripting", "storage"})
+        self.assertNotIn("host_permissions", manifest)
+        self.assertNotIn("content_scripts", manifest)
+        self.assertNotIn("externally_connectable", manifest)
+        manifest["host_permissions"] = ["http://127.0.0.1/*", "https://gemini.google.com/*"]
+        url, settings = await self.screen_setup()
+        ticket = (await self.api("ticket"))["value"]
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp) / "bridge"
+            ext.mkdir()
+            (ext / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+            for name in source.glob("*.js"):
+                body = name.read_text("utf-8").replace("http://127.0.0.1:18767", self.panel)
+                (ext / name.name).write_text(body, "utf-8")
+            async with async_playwright() as pw:
+                ctx = await pw.chromium.launch_persistent_context(
+                    str(Path(tmp) / "profile"), channel="msedge", headless=True,
+                    args=[f"--disable-extensions-except={ext}", f"--load-extension={ext}",
+                          "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
+                try:
+                    async def isolate(route):
+                        if route.request.url.startswith(self.panel + "/"):
+                            return await route.continue_()
+                        if route.request.url == "https://gemini.google.com/app/mock":
+                            return await route.fulfill(content_type="text/html", body="""<!doctype html>
+                              <input-area-v2><rich-textarea><div class="ql-editor" contenteditable="true"></div>
+                              </rich-textarea><button>Send</button></input-area-v2><script>
+                              window.files=[]; window.sent=false;
+                              document.querySelector('button').onclick=()=>window.sent=true;
+                              document.querySelector('.ql-editor').onpaste=async e=>{
+                                e.preventDefault(); const f=e.clipboardData.files[0];
+                                const bytes=new Uint8Array(await f.arrayBuffer());
+                                files.push([f.type,btoa(Array.from(bytes, b=>String.fromCharCode(b)).join(''))]);
+                              };</script>""")
+                        await route.abort()
+                    await ctx.route("**/*", isolate)
+                    worker = ctx.service_workers[0] if ctx.service_workers else await ctx.wait_for_event("serviceworker", timeout=8000)
+                    async def select(origin):
+                        await worker.evaluate("""async origin => {
+                          const tab=(await chrome.tabs.query({})).find(t=>t.url?.startsWith(origin));
+                          await selectTab(tab);
+                        }""", origin)
+                    chat = await ctx.new_page()
+                    await chat.goto("https://gemini.google.com/app/mock")
+                    await select("https://gemini.google.com/")
+                    page = ctx.pages[0]
+                    await page.bring_to_front()
+                    await page.add_init_script("""Object.defineProperty(navigator.mediaDevices,'getDisplayMedia',{value:async()=>{
+                      const c=document.createElement('canvas'); c.width=120; c.height=70;
+                      const s=c.captureStream(10), track=s.getVideoTracks()[0];
+                      track.getSettings=()=>({displaySurface:'window'});
+                      setInterval(()=>{const g=c.getContext('2d');g.fillStyle='#fa3200';g.fillRect(0,0,50,70);},40);
+                      return s;
+                    }});""")
+                    await page.goto(self.panel + "/#" + ticket)
+                    await self.expand_workspace(page)
+                    await page.locator('#service-sections [data-op="screen-start"]').click()
+                    await expect(page.locator('[data-op="screen-copy"]')).to_be_visible()
+                    await select(self.panel)
+                    pair = page.locator('[data-op="screen-pair"]')
+                    await expect(pair).to_have_text("开启自动附图")
+                    await self.request_frame(url)
+                    self.assertEqual(await chat.evaluate("files.length"), 0)
+                    await pair.click()
+                    await expect(pair).to_have_text("关闭自动附图")
+                    await self.request_frame(url, format="preview")
+                    response = await self.request_frame(url)
+                    await chat.wait_for_function("files.length > 0", timeout=4500)
+                    self.assertTrue(await chat.evaluate("data=>files.length===1 && files[0][0]==='image/png' && files[0][1]===data", response["content"][0]["data"]))
+                    await chat.locator('.ql-editor').fill('unsent draft')
+                    await self.request_frame(url)
+                    await expect(page.locator('#access-alert')).to_contain_text('未附图')
+                    await expect(chat.locator('.ql-editor')).to_have_text('unsent draft')
+                    # A composer with an explicit file drop zone must receive a
+                    # single file via drop, never a second copy via paste.
+                    await chat.locator('.ql-editor').fill('')
+                    await chat.evaluate("""() => {
+                      const area = document.querySelector('input-area-v2');
+                      area.setAttribute('xap-dropzone',''); window.dragSteps=[];
+                      for(const type of ['dragenter','dragover','drop']) area.addEventListener(type, async e=>{
+                        e.preventDefault(); dragSteps.push(type);
+                        if (type !== 'drop') return;
+                        const f=e.dataTransfer.files[0]; const reader=new FileReader();
+                        reader.onload=()=>files.push([f.type, reader.result.split(',')[1]]);
+                        reader.readAsDataURL(f);
+                      });
+                    }""")
+                    other = await self.request_frame(url)
+                    await chat.wait_for_function("files.length>1", timeout=4500)
+                    self.assertEqual(await chat.evaluate("dragSteps"), ["dragenter", "dragover", "drop"])
+                    self.assertTrue(await chat.evaluate("data=>files.length===2 && files[1][0]==='image/png' && files[1][1]===data", other["content"][0]["data"]))
+                    await chat.evaluate("history.pushState({}, '', '/app/other')")
+                    await chat.locator('.ql-editor').fill('')
+                    await self.request_frame(url)
+                    await expect(pair).to_have_count(0)
+                    self.assertEqual(await chat.evaluate("[files.length, sent]"), [2, False])
+                    await page.locator('[data-op="screen-stop"]').click()
+                    await expect(page.locator('[data-op="screen-copy"]')).to_have_count(0)
+                finally:
+                    await ctx.close()
+
+    @unittest.skipUnless(os.getenv("GATEWAY_EDGE_TEST") == "1", "Optional Edge + Playwright test")
+    async def test_edge_vision_and_screenshot_prompts_are_distinct_on_one_link(self):
+        from playwright.async_api import async_playwright, expect
+
+        issued, _ = await self.issue_continuous(["request_screenshot", "vision_probe"])
+        ticket = (await self.api("ticket"))["value"]
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="msedge", headless=True)
+            page = await browser.new_page(viewport={"width": 320, "height": 780})
+            page.set_default_timeout(5000)
+            await page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {value:{
+                writeText:async text=>{window.copied=text}}})""")
+            await page.goto(self.panel + "/#" + ticket)
+            await self.expand_workspace(page)
+            panel = page.locator("#vision-trial")
+            trial = panel.get_by_role("button", name="复制图传盲测提示词")
+            screen = page.get_by_role("button", name="复制窗口截图提示词")
+            await expect(panel).to_contain_text("图传盲测 · 已就绪")
+            await screen.click()
+            prompt = await page.evaluate("window.copied")
+            self.assertIn("request_screenshot", prompt)
+            self.assertNotIn("vision_probe", prompt)
+            await trial.click()
+            prompt = await page.evaluate("window.copied")
+            self.assertIn("vision_probe", prompt)
+            self.assertNotIn("request_screenshot", prompt)
+            self.assertNotIn(issued["value"], prompt)
+            self.assertFalse(self.backend.workspace.vision.cards)
+            self.assertIsNone(self.backend.workspace.screen)
+            self.assertTrue(await page.evaluate("document.body.scrollWidth <= innerWidth"))
+            await self.api("workspace-revoke", nonce=issued["nonce"])
+            await expect(trial).to_have_count(0)
+            await expect(screen).to_have_count(0)
+            await expect(panel).to_contain_text("等待连接")
+            await browser.close()
+
+    @unittest.skipUnless(os.getenv("GATEWAY_EDGE_TEST") == "1", "Optional Edge + Playwright test")
+    async def test_edge_screen_pick_once_live_call_background_stop_and_revoke(self):
+        from playwright.async_api import async_playwright, expect
+
+        url, settings = await self.screen_setup()
+        ticket = (await self.api("ticket"))["value"]
+        ws = self.backend.workspace
+        errors = []
+
+        async def wait_for(predicate):
+            # Poll outside the page: the panel forbids eval from injected timers.
+            async with asyncio.timeout(4):
+                while not await page.evaluate(predicate):
+                    await asyncio.sleep(.04)
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="msedge", headless=True)
+            page = await browser.new_page(viewport={"width": 320, "height": 780})
+            page.set_default_timeout(7000)
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            await page.add_init_script("""
+                window.picks = 0;
+                window.surface = 'window';
+                window.color = 'green';
+                Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {value: async opts => {
+                  if (opts.audio !== false || opts.monitorTypeSurfaces !== 'exclude' ||
+                      opts.surfaceSwitching !== 'exclude' || !navigator.userActivation.isActive) throw Error('picker');
+                  window.picks++;
+                  const canvas = document.createElement('canvas');
+                  canvas.width = 1600; canvas.height = 717;
+                  const ctx = canvas.getContext('2d');
+                  const stream = canvas.captureStream(15);
+                  const track = window.testTrack = stream.getVideoTracks()[0];
+                  track.getSettings = () => ({displaySurface: window.surface});
+                  const timer = setInterval(() => {
+                    if (track.readyState === 'ended') return clearInterval(timer);
+                    ctx.fillStyle = window.color;
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                  }, 50);
+                  return stream;
+                }});
+            """)
+            await page.goto(self.panel + "/#" + ticket)
+            await self.expand_workspace(page)
+            start = page.locator('#service-sections [data-op="screen-start"]')
+            stop = page.locator('#access-alert [data-op="screen-stop"]')
+            await expect(start).to_be_visible()
+            await expect(page.get_by_role("button", name="复制窗口截图提示词")).to_be_visible()
+            await expect(page.get_by_role("button", name="复制图传盲测提示词")).to_have_count(0)
+            await expect(page.locator('#vision-trial')).to_contain_text('当前连接未开启')
+            await page.evaluate("window.surface = 'monitor'")
+            await start.click()
+            await wait_for("window.testTrack?.readyState === 'ended'")
+            self.assertIsNone(ws.screen)
+            await page.evaluate("window.surface = 'window'; window.picks = 0")
+            first = self.request_frame(url)
+            key = await self.pending_id(first, "request_screenshot")
+            await page.get_by_role("button", name="选择截屏来源").click()
+            await page.locator('#dialog [data-op="screen-start"]').click()
+            picture = (await asyncio.wait_for(first, 8))["content"][0]
+            self.assertEqual(picture["mimeType"], "image/png")
+            self.assertNotIn(key, ws.reviews)
+            await expect(stop).to_be_visible()
+            self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
+            await page.evaluate("""() => {
+              window.color = 'red';
+              Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+            }""")
+            await page.wait_for_timeout(230)
+            second = (await asyncio.wait_for(self.request_frame(url), 8))["content"][0]
+            self.assertNotEqual(picture["data"], second["data"])
+            self.assertEqual(await page.evaluate('[window.picks, testTrack.readyState]'), [1, "live"])
+            self.assertFalse(ws.pending)
+            self.assertFalse(ws.results)
+            await page.evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))")
+            await expect(page.locator("#access-alert")).to_contain_text("已按需截图 2 次")
+            await expect(page.locator('#vision-trial')).to_contain_text('窗口截图不会触发盲测')
+            await expect(page.locator('#vision-trial')).not_to_contain_text('收到 GET')
+            # The clipboard is a test double, never the machine's real clipboard.
+            await page.evaluate("""() => {
+              Object.defineProperty(navigator, 'clipboard', {value: {write: async items => {
+                if (!navigator.userActivation.isActive) throw Error('not a click');
+                const blob = await items[0].getType('image/png');
+                const bitmap = await createImageBitmap(blob);
+                window.clipSize = [bitmap.width, bitmap.height]; bitmap.close();
+              }}});
+            }""")
+            await page.get_by_role("button", name="复制当前画面").click()
+            await wait_for("window.clipSize")
+            self.assertEqual(await page.evaluate("clipSize"), [1600, 717])
+            self.assertEqual(ws.screen.count, 2)
+            self.assertTrue(await page.evaluate('document.body.scrollWidth <= innerWidth'))
+            preview = await asyncio.wait_for(self.request_frame(url, format="preview"), 8)
+            self.assertEqual([b["type"] for b in preview["content"]], ["image"])
+            png = base64.b64decode(preview["content"][0]["data"], validate=True)
+            self.assertLessEqual(len(png), 128 * 1024)
+            self.assertEqual(int.from_bytes(png[16:20], "big"), 512)
+            self.assertEqual(int.from_bytes(png[20:24], "big"), 229)
+            # Stop while a grab is blocked. A late bitmap must be discarded.
+            await page.evaluate("""() => {
+              window.ImageCapture = class {
+                grabFrame() { return new Promise(resolve => { window.finishGrab = resolve; }); }
+              };
+            }""")
+            interrupted = self.request_frame(url)
+            await wait_for("typeof window.finishGrab === 'function'")
+            await stop.click()
+            self.assertTrue((await asyncio.wait_for(interrupted, 3))["isError"])
+            await page.evaluate("finishGrab({close: () => { window.discarded = true; }})")
+            await wait_for("window.discarded")
+            await expect(page.get_by_role("button", name="复制当前画面")).to_have_count(0)
+            await expect(start).to_be_visible()
+            self.assertIsNone(ws.screen)
+            self.assertEqual(await page.evaluate("testTrack.readyState"), "ended")
+            self.assertEqual(ws.access.session_id, settings["session_id"])
+            await page.evaluate("window.surface = 'browser'")
+            await start.click()
+            await expect(stop).to_be_visible()
+            await page.evaluate("testTrack.dispatchEvent(new Event('ended'))")
+            await expect(start).to_be_visible()
+            self.assertIsNone(ws.screen)
+            await start.click()
+            await expect(stop).to_be_visible()
+            # A real reload ends the old track and never reopens the picker silently.
+            await page.reload()
+            await self.expand_workspace(page)
+            await expect(start).to_be_visible()
+            self.assertIsNone(ws.screen)
+            self.assertEqual(await page.evaluate("window.picks"), 0)
+            await start.click()
+            await expect(stop).to_be_visible()
+            await self.api("full-stop", session_id=settings["session_id"])
+            await wait_for("testTrack.readyState === 'ended'")
+            await expect(stop).not_to_be_visible()
+            self.assertIsNone(ws.screen)
+            self.assertFalse(errors)
+            await browser.close()
 
     async def test_grant_and_full_together_bind_one_seen_address(self):
         await self.api("tools", allowed=["request_shell"])
@@ -409,7 +1052,7 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page = await browser.new_page(viewport={"width": 380, "height": 800})
             page.set_default_timeout(9000)
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator("#folder-list .service").click()
+            await self.expand_workspace(page)
             async with self.waiting_call(url, "request_shell", command="Write-Output 'sample'") as (task, key):
                 await page.get_by_role("button", name="核对命令").click()
                 await page.locator("#approve-output").click()
@@ -430,13 +1073,13 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             behavior = page.locator(".course .connection-behavior")
             await expect(behavior).to_contain_text("普通文件操作可直接执行")
             await expect(behavior).not_to_contain_text("后台测试")
-            await expect(page.locator(".ws-perms")).to_contain_text("当前连接可直接执行已开放的文件修改")
+            await expect(page.locator(".workspace-detail")).to_contain_text("当前连接可直接执行已开放的文件修改")
             self.assertNotIn(issued["value"], await page.content())
             self.assertEqual((await self.call_at(url, "request_shell", command="Write-Output 123"))["output"].strip(), "123")
             await profiles.get_by_role("button", name="要求审核").click()
             await expect(page.locator("#access-alert")).to_be_hidden()
             await expect(behavior).to_contain_text("文件修改需逐条审批")
-            await expect(page.locator(".ws-perms")).not_to_contain_text("当前连接可直接执行已开放的文件修改")
+            await expect(page.locator(".workspace-detail")).not_to_contain_text("当前连接可直接执行已开放的文件修改")
             self.assertEqual(self.backend.workspace.access.mode, "ask")
             self.assertTrue(self.backend.grant.workspace_link.active)
             await browser.close()
@@ -452,8 +1095,8 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page.set_default_timeout(8000)
             await page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value:{writeText: async () => {}}})")
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator("#folder-list .service").click()
-            full = page.locator("#ws-profiles [data-op=full-review]")
+            await self.expand_workspace(page)
+            full = page.locator("#ws-profiles .mode-button[data-mode=full]")
             title = page.locator("#modal-title")
             confirm = page.locator("#confirm")
             await expect(full).to_be_enabled()
@@ -511,8 +1154,8 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
                 page = await browser.new_page()
                 page.set_default_timeout(8000)
                 await page.goto(self.panel + "/#" + ticket)
-                await page.locator("#folder-list .service").click()
-                full = page.locator("[data-op=full-review]")
+                await self.expand_workspace(page)
+                full = page.locator(".mode-button[data-mode=full]")
                 await full.click()
                 await expect(page.locator("#dialog")).to_contain_text("登录 Tailscale")
                 await page.locator("#dialog [data-op=network]").click()
@@ -551,8 +1194,8 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page = await browser.new_page()
             page.set_default_timeout(8000)
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator("#folder-list .service").click()
-            full = page.locator("[data-op=full-review]")
+            await self.expand_workspace(page)
+            full = page.locator(".mode-button[data-mode=full]")
             await full.click()
             await expect(page.locator("#dialog")).to_contain_text("当前地址没有终端工具")
             await expect(page.locator("#dialog")).to_contain_text("1 个文件差异")
@@ -595,8 +1238,8 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("request", lambda request: calls.append(request.url.split("/")[-1]))
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator("#folder-list .service").click()
-            full = page.locator("[data-op=full-review]")
+            await self.expand_workspace(page)
+            full = page.locator(".mode-button[data-mode=full]")
             await expect(full).to_be_enabled()
             await full.click()
             await expect(page.locator("#modal-title")).to_have_text("等待 Gemini 读取工具清单")
@@ -670,9 +1313,9 @@ class ApprovalWaitTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             page = await browser.new_page(viewport={"width": 380, "height": 800})
             page.set_default_timeout(8000)
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator("#folder-list .service").click()
+            await self.expand_workspace(page)
             await expect(page.locator("#access-alert")).to_contain_text("仅本机")
-            await expect(page.locator("[data-op=full-review]")).to_have_attribute("aria-pressed", "false")
+            await expect(page.locator(".mode-button[data-mode=full]")).to_have_attribute("aria-pressed", "false")
             cmd = "Write-Output '<b>visible</b>'"
             async with self.waiting_call(url, "request_shell", command=cmd) as (task, key):
                 await page.locator("[data-op=grant-command]").click()

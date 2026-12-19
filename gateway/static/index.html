@@ -11,49 +11,19 @@
     <script defer src="/app.js"></script>
   </head>
   <body>
-    <a href="#main" class="skip">跳到服务详情</a>
-    <header>
-      <div class="wrap bar">
-        <div class="brand">
-          <img class="mark" alt="" src="/gateway.ico">
-          <span>DeskPier</span>
-          <span class="preview" id="release" hidden></span>
-        </div>
-        <div class="row">
-          <span id="network" class="status">连接中</span
-          ><button class="plain" data-op="logs"><i data-icon="history"></i>操作记录</button
-          ><button class="plain" data-op="help"><i data-icon="help"></i>接入指南</button>
-        </div>
-      </div>
-    </header>
     <div id="locked" class="wrap" hidden>
       <h1>请从本机打开面板</h1>
       <p>双击项目目录里的「打开面板.bat」，获取新的访问权限。</p>
     </div>
     <div id="access-alert" class="wrap" role="status" hidden></div>
-    <div id="workspace" class="wrap layout" hidden>
-      <aside>
-        <div class="aside-title">
-          <h2>我的服务</h2>
-          <span id="count"></span>
-        </div>
-        <nav id="servers" aria-label="选择服务"></nav>
-        <button class="add" data-op="json" hidden><i data-icon="plus"></i>粘贴 JSON 添加</button>
-        <button class="add" data-op="preview"><i data-icon="plus"></i>从 Codex 导入</button>
-        <div id="folders" hidden>
-          <div class="aside-title">
-            <h2>本地工作区</h2>
-            <span id="folder-count"></span>
-          </div>
-          <nav id="folder-list" aria-label="选择工作区"></nav>
-          <button class="add" data-op="folder"><i data-icon="plus"></i>添加本地目录</button>
-        </div>
-        <button class="plain danger" id="disconnect-all" data-op="disconnect-all" hidden>
-          关闭全部公网访问
-        </button>
-        <small id="version"></small>
-      </aside>
-      <main id="main" tabindex="-1"></main>
+    <div id="panel-error" class="wrap" role="alert" hidden>
+      <h1>控制台加载失败</h1>
+      <p>请重试。如果开发目录缺少前端资源，请在 web 目录运行 npm run build 后重启网关。</p>
+      <button id="overview-open" data-op="overview">重新加载控制台</button>
+    </div>
+    <div id="overview-pane" hidden>
+      <div slot="welcome" id="welcome"></div>
+      <div slot="sections" id="service-sections"></div>
     </div>
     <dialog id="dialog" aria-labelledby="modal-title">
       <div class="row between">

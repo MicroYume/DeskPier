@@ -35,7 +35,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(result['output'], 'a' * OUTPUT_LIMIT)
 
     def test_reject_invisible_and_oversized_commands(self):
-        for command in ['', '   ', 'x' * 4097, 'a\r\nb', 'a\x00b', 'a\u202eb', 'a\u200bb']:
+        for command in ['', '   ', 'x' * 8193, 'a\rb', 'a\x00b', 'a\u202eb', 'a\u200bb']:
             with self.subTest(command=command[:12]), self.assertRaises(UserError):
                 validate_command(command)
 
@@ -313,14 +313,14 @@ class TerminalTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
                 }});
             ''')
             await page.goto(self.panel + '/#' + ticket)
-            await page.locator('#folder-list .service').click()
+            await self.expand_workspace(page)
             await page.locator('#agent-tools summary').click()
-            for count, name in enumerate(['申请单次截屏', '申请终端命令'], 1):
-                switch = page.get_by_role('switch', name=name)
-                await expect(switch).not_to_be_checked()
+            for count, name in enumerate(['启用 截取一帧', '启用 运行终端命令'], 1):
+                switch = page.get_by_role('button', name=name)
+                await expect(switch).to_have_attribute('aria-pressed', 'false')
                 await switch.click()
                 await page.locator('#confirm').click()
-                await expect(page.locator('#agent-tools summary')).to_contain_text(f'{count} / 8')
+                await expect(page.locator('#agent-tools summary')).to_contain_text(f'{count} / 9')
             _, endpoint, _ = await self.issue(mode='standard', tools=self.backend.allowed())
             key = (await self.call_at(endpoint, SCREEN))['request_id']
             await page.get_by_role('button', name='选择截屏来源').click()
@@ -351,11 +351,12 @@ class TerminalTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.call_at(endpoint, 'request_status', request_id=key),
                              {'status': 'completed', 'exit_code': 7})
             await expect(page.locator('#shell-status')).to_contain_text('退出码 7')
-            await page.locator('[data-op=full-review]').click()
+            await page.locator('.mode-button[data-mode=full]').click()
             await expect(page.locator('#dialog')).to_contain_text('当前地址不支持连续调用')
             await page.keyboard.press('Escape')
             self.assertTrue(self.backend.grant.workspace_link.active)
             self.assertIsNone(self.backend.workspace.access.key)
+            await page.locator('#local-tools > summary').click()
             await page.locator('[data-op=credentials]').click()
             await page.locator('[data-op=local-review]').click()
             start = page.locator('#full-start')
@@ -409,11 +410,12 @@ class TerminalTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             await page.evaluate('window.late()')
             await page.wait_for_function("window.syntheticTrack.readyState === 'ended'")
             self.assertIsNone(self.backend.workspace.shared_image)
-            await page.locator('[data-op=full-review]').click()
+            await page.locator('.mode-button[data-mode=full]').click()
             await expect(page.locator('#modal-title')).to_have_text('生成 Gemini 连接地址？')
             await page.keyboard.press('Escape')
             self.assertIsNone(self.backend.grant.workspace_link)
             self.assertIsNone(self.backend.workspace.access.key)
+            await page.locator('#local-tools > summary').click()
             await page.locator('[data-op=credentials]').click()
             await page.locator('[data-op=local-review]').click()
             await page.locator('#full-start').click()

@@ -31,6 +31,11 @@ class SimulatedCrash(BaseException):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows workspace")
 class DraftPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def expand_workspace(self, page):
+        row = page.locator(f'article[data-sid="{self.sid}"] button.row')
+        if await row.get_attribute('aria-expanded') != 'true':
+            await row.click()
+
     async def asyncSetUp(self):
         self.root = temporary(self)
         self.original = b"hello\r\n"
@@ -231,10 +236,10 @@ journal.commit_draft({
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
-            await expect(page.locator("#network")).to_have_text("本机在线")
+            await expect(page.locator("#overview-pane h1")).to_be_visible()
             await expect(page.locator("#recovery-panel")).to_contain_text("1 项待处理")
-            await expect(page.locator("#folder-list .active")).to_have_attribute("data-sid", self.sid)
-            await expect(page.locator("#folder-list .active")).to_contain_text("1 项待恢复")
+            await expect(page.locator(f'article[data-sid="{self.sid}"] button.row')).to_have_attribute('aria-expanded', 'true')
+            await expect(page.locator('.workspace-summary')).to_contain_text('1 项待恢复')
             await page.locator("[data-op=recovery-preview]").click()
             await expect(page.locator("#recovery-files")).to_contain_text("one.txt")
             await expect(page.locator("#recovery-files")).not_to_contain_text("empty.txt")
@@ -1063,7 +1068,8 @@ journal.commit_draft({
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
-            await expect(page.locator("#network")).to_have_text("本机在线")
+            await self.expand_workspace(page)
+            await expect(page.locator("#overview-pane h1")).to_be_visible()
             await page.get_by_text("兼容连接", exact=True).click()
             await expect(page.locator("[data-op=workspace-advanced-draft-link]")).to_be_enabled()
             await page.locator("[data-op=workspace-advanced-draft-link]").click()
@@ -1126,6 +1132,7 @@ journal.commit_draft({
             page = await browser.new_page(viewport={"width": 360, "height": 780})
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
+            await self.expand_workspace(page)
             await page.locator("[data-op=draft-preview]").click()
             await expect(page.locator("#draft-files")).to_contain_text("长行")
             sizing = await page.locator(".draft-diff").first.evaluate(
@@ -1145,6 +1152,7 @@ journal.commit_draft({
             self.assertEqual((self.root / "hello.txt").read_text("utf-8"), long_line)
             self.assertTrue((self.root / "empty.txt").exists())
             key = self.backend.workspace.journal.entries[0]["id"]
+            await page.locator("#file-history > summary").click()
             await page.locator(f"[data-op=history-preview][data-key='{key}']").click()
             await expect(page.locator("#history-files")).to_contain_text("将删除")
             await expect(page.locator("#history-files")).to_contain_text("empty.txt")
@@ -1183,7 +1191,7 @@ journal.commit_draft({
             page = await browser.new_page(viewport={"width": 360, "height": 780})
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
-            await page.locator(f"[data-op=select][data-sid='{self.sid}']").click()
+            await self.expand_workspace(page)
             await expect(page.locator("#recovery-panel")).to_contain_text("上次修改未完成")
             await page.locator("[data-op=recovery-preview]").click()
             await expect(page.locator("#recovery-files")).to_contain_text("hello.txt")
@@ -1222,6 +1230,7 @@ journal.commit_draft({
             page = await browser.new_page(viewport={"width": 360, "height": 780})
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
+            await self.expand_workspace(page)
             start = page.locator("[data-op=draft-preview]")
             await start.click()
             await expect(page.locator("#draft-files")).to_contain_text("迟到预览正文")
@@ -1264,7 +1273,7 @@ journal.commit_draft({
             await page.route("**/api/draft-preview", hold_replaced_response)
             await start.click()
             await asyncio.wait_for(replaced_fetch.wait(), 8)
-            await page.evaluate("document.querySelector('[data-op=help]').click()")
+            await page.evaluate("guide()")
             await expect(page.locator("#modal-title")).to_have_text("接入指南")
             replaced_release.set()
             await page.wait_for_timeout(200)
@@ -1296,11 +1305,13 @@ journal.commit_draft({
             page = await browser.new_page(viewport={"width": 360, "height": 780})
             page.set_default_timeout(8500)
             await page.goto(self.panel + "/#" + ticket)
+            await self.expand_workspace(page)
             for scenario in ("revoke", "replace", "expire", "disconnect"):
                 issued, url = await self.issue()
                 text = f"{scenario}-旧草稿正文"
                 await self.call_at(url, "write_text", path="hello.txt", text=text)
                 await page.reload()
+                await self.expand_workspace(page)
                 await page.locator("[data-op=draft-preview]").click()
                 await expect(page.locator("#draft-files")).to_contain_text(text)
                 if scenario == "revoke":
@@ -1322,6 +1333,7 @@ journal.commit_draft({
             issued, url = await self.issue()
             await self.call_at(url, "write_text", path="hello.txt", text="撤销后才送达的正文")
             await page.reload()
+            await self.expand_workspace(page)
             fetched = asyncio.Event()
             release = asyncio.Event()
 

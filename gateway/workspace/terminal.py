@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from ..config import UserError
-from ..course_link import WorkspaceLink
+from ..course_link import AddressLink, WorkspaceLink
 from .testjob import run_process
 from .toolcheck import POWERSHELL
 
@@ -17,14 +17,23 @@ SCREEN = 'request_screenshot'
 OUTPUT_LIMIT = 32768
 TIMEOUT = 120
 PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n'
+COMMAND_LIMIT = 8192
 
 
 def validate_command(value):
-    if not isinstance(value, str) or not value.strip() or len(value) > 4096 or any(
-        not char.isprintable() and char != '\n' or unicodedata.bidirectional(char) in ('R', 'AL', 'AN')
-        for char in value
-    ):
-        raise UserError('命令须为 1 至 4096 字符的可见 PowerShell 文本，换行请用 LF。')
+    if not isinstance(value, str):
+        raise UserError(f'command 必须是 PowerShell 文本，最多 {COMMAND_LIMIT} 个字符。')
+    size = f'当前 {len(value)} 个字符，上限 {COMMAND_LIMIT}。'
+    if len(value) > COMMAND_LIMIT:
+        raise UserError(f'脚本过长：{size}请分段提交，写文件建议使用 write_text。')
+    if not value.strip():
+        raise UserError(f'命令不能为空或只有空白。{size}')
+    # Preserve CRLF and tabs verbatim: rewriting them can change a here-string.
+    for index, char in enumerate(value):
+        if char in '\n\t' or (char == '\r' and value[index + 1:index + 2] == '\n'):
+            continue
+        if not char.isprintable() or unicodedata.bidirectional(char) in ('R', 'AL', 'AN'):
+            raise UserError(f'第 {index + 1} 个字符 U+{ord(char):04X} 不允许。换行请用 LF 或 CRLF。{size}')
 
 
 class Output:
@@ -90,7 +99,15 @@ class AccessPolicy:
     def accepts(self, token):
         return bool(self.key and isinstance(token, str) and hmac.compare_digest(token.encode(), self.key.encode()))
 
+    def policy(self, token):
+        # Named links own a distinct, immutable policy. Never inherit the legacy grant.
+        if isinstance(token, AddressLink):
+            return token.review_mode, token.elevation
+        return self.mode, self.session_id
+
     def elevated(self, public, token):
+        if public and isinstance(token, AddressLink):
+            return token.review_mode == 'full' and self.workspace.backend.check(True, token)
         if public:
             return self.link is not None and token is self.link and self.workspace.backend.check(True, token)
         return self.accepts(token)
@@ -161,7 +178,8 @@ class AccessPolicy:
             result.update(request_id=key, command=self.workspace.pending[key]['change']['command'])
         return result
 
-    def activate(self, ticket, acknowledge, *, approving=None, duration=None, run_request=None):
+    def activate(self, ticket, acknowledge, *, approving=None, duration=None, run_request=None,
+                 before_approve=None):
         # One ticket is scoped to this link, its activation phase, and the displayed pending command.
         ws = self.workspace
         backend = ws.backend
@@ -178,6 +196,10 @@ class AccessPolicy:
         if approving is not None:
             if approving is not link:
                 raise UserError('连接已变化，请重新确认。')
+            # A fixed address saves ordinary consent only. A failed save must not
+            # activate either permission, and the review ticket is already spent.
+            if before_approve is not None:
+                before_approve()
             link.approve(duration)
         if self.session_id:
             self.stop()  # Explicit swap from the local-only credential. Never grant both.
@@ -209,6 +231,8 @@ class AccessPolicy:
         session = self.session_id
         self.link = self.key = self.session_id = None
         ws = self.workspace
+        if ws.screen:
+            ws.screen.stop()
         for request, item in list(ws.results.items()):
             if item.get('elevation') == session:
                 if ws.job and ws.job.key == request:

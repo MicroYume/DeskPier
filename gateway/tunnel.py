@@ -107,10 +107,13 @@ class Tunnel:
     def routes(self):
         return [b for b in self.hub.backends.values() if b.grant]
 
+    def in_use(self):
+        return bool(self.routes() or self.hub.addresses.active)
+
     async def refresh(self):
         async with self.lock:
             base = await asyncio.to_thread(funnel.public_base)
-            if self.routes() and self.hub.base != base:
+            if self.in_use() and self.hub.base != base:
                 self.disconnect("Tailscale 域名已变化，原公网授权已撤销。")
             else:
                 self.error = "" if base else NO_NETWORK
@@ -118,6 +121,7 @@ class Tunnel:
 
     def disconnect(self, error=""):
         self.generation += 1
+        self.hub.addresses.disconnect()
         for b in self.routes():
             b.grant = None
             b.log("已撤销公网授权")
@@ -133,29 +137,35 @@ class Tunnel:
             self.hub.log("gateway", error)
 
     def release_if_unused(self):
-        if self.mode in ("managed", "external") and not self.routes():
+        if self.mode in ("managed", "external") and not self.in_use():
             self.disconnect()
 
     async def connect(self, backend, data):
+        def validate():
+            if (
+                not self.hub.base
+                or data.get("base") != self.hub.base
+                or backend.grant
+                or backend.state != "running"
+                or not backend.allowed()
+                or data.get("confirm") != backend.allowed()
+                or data.get("others") != [b.sid for b in self.routes()]
+            ):
+                raise UserError("服务、网址或权限已变化，请刷新后重新确认。")
+
+        await self.ensure(validate, lambda: backend.open_route(data))
+        backend.log("自动转发已就绪" if self.child else "已复用现有转发")
+
+    async def ensure(self, validate, publish):
         epoch = self.generation
         async with self.lock:
-
             def check():
                 if epoch != self.generation or self.hub.shutdown.is_set():
                     raise UserError("连接已取消。")
-                if (
-                    not self.hub.base
-                    or data.get("base") != self.hub.base
-                    or backend.grant
-                    or backend.state != "running"
-                    or not backend.allowed()
-                    or data.get("confirm") != backend.allowed()
-                    or data.get("others") != [b.sid for b in self.routes()]
-                ):
-                    raise UserError("服务、网址或权限已变化，请刷新后重新确认。")
+                validate()
 
             check()
-            if self.mode == "idle" and self.routes():
+            if self.mode == "idle" and self.in_use():
                 raise UserError("请先关闭手动开启的公网路由，再使用自动连接。")
             self.error = ""
             try:
@@ -185,12 +195,11 @@ class Tunnel:
                                 break
                     self.mode = "managed"
                 check()
-                backend.open_route(data)
+                publish()
                 if not self.watch:
                     self.watch = asyncio.create_task(self.monitor())
-                backend.log("自动转发已就绪" if self.child else "已复用现有转发")
-            except (UserError, TimeoutError) as exc:
-                if epoch == self.generation and not self.routes():
+            except (UserError, TimeoutError, OSError) as exc:
+                if epoch == self.generation and not self.in_use():
                     self.disconnect(str(exc) if isinstance(exc, UserError) else FAILED)
                 if isinstance(exc, TimeoutError):
                     raise UserError(FAILED) from None

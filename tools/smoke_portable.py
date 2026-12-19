@@ -47,7 +47,9 @@ async def check(first):
                 r = await ui.post('/api/'+op,json={'id':sid,**data})
                 assert r.status_code == 200, (op, r.status_code, r.text[:200])
                 return r.json()
-            for path in ('/', '/app.js', '/style.css'):
+            state = await api('state')
+            assert state['version'] == SERVER_VERSION and state['overview'] is True
+            for path in ('/', '/app.js', '/style.css', '/overview.js'):
                 assert (await ui.get(path)).is_success
             async with asyncio.timeout(40):
                 while hub.backends['demo'].state != 'running':

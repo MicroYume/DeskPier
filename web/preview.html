@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; img-src 'self' file:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'">
+  <title>DeskPier · 离线预览</title>
+  <link rel="icon" href="../gateway/static/gateway.ico">
+  <style>
+    body { margin: 0; background: #f6f8fc; font: 14px/1.6 'Segoe UI','Microsoft YaHei UI',system-ui,sans-serif; color: #16243d; }
+    dialog { border: 0; border-radius: 14px; width: min(390px, 76vw); padding: 22px; color: inherit; }
+    dialog::backdrop { background: #0b204a66; }
+    dialog small { color: #576986; }
+    dialog h2 { margin: 10px 0; font-size: 19px; }
+    dialog p { white-space: pre-line; overflow-wrap: anywhere; }
+    dialog footer { text-align: right; margin-top: 20px; }
+    dialog button { background: white; border: 1px solid #d2dceb; color: inherit; border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
+    #apply { background: #2358d7; color: white; border-color: #2358d7; margin-left: 8px; }
+  </style>
+  <script defer src="./build/overview.js"></script>
+  <script defer src="./preview.js"></script>
+</head>
+<body><div id="preview">请先在 web 目录运行 npm ci 和 npm run build。</div>
+  <dialog aria-labelledby="title">
+    <small>离线演示 · 仅修改当前页面的模拟数据</small>
+    <h2 id="title"></h2><p></p>
+    <footer><button id="dismiss">关闭</button><button id="apply"></button></footer>
+  </dialog>
+</body>
+</html>

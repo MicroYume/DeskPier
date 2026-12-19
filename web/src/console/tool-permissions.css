@@ -1,0 +1,76 @@
+/* Dedicated, conflict-free polish for DeskPier Console ToolPermissions.
+ * Primary layout & colors use Tailwind CSS v4 utilities inside ToolPermissions.vue.
+ * All rules are scoped under .dp-tp-root and layered cleanly beneath Tailwind utilities.
+ */
+@layer components {
+  .dp-tp-root {
+    font-variant-numeric: tabular-nums;
+    color-scheme: light;
+  }
+
+  .dp-tp-search-input::-webkit-search-decoration,
+  .dp-tp-search-input::-webkit-search-cancel-button,
+  .dp-tp-search-input::-webkit-search-results-button,
+  .dp-tp-search-input::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .dp-tp-name {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .dp-tp-switch {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .dp-tp-thumb[data-state='checked'] {
+    transform: translateX(100%);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .dp-tp-switch {
+      transition:
+        background-color 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+        border-color 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+        opacity 140ms ease;
+    }
+
+    .dp-tp-thumb {
+      transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dp-tp-switch,
+    .dp-tp-thumb {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .dp-tp-root button:focus-visible,
+    .dp-tp-root input:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+
+    .dp-tp-switch {
+      outline: 1px solid ButtonText;
+    }
+
+    .dp-tp-switch[data-state='checked'] {
+      background-color: Highlight;
+    }
+
+    .dp-tp-thumb {
+      background-color: ButtonText;
+      forced-color-adjust: none;
+    }
+
+    .dp-tp-switch[data-state='checked'] .dp-tp-thumb {
+      background-color: HighlightText;
+    }
+  }
+}

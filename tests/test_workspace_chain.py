@@ -324,7 +324,11 @@ class SourceSnapshotTests(unittest.TestCase):
             self.assertIn("hybrid", text)
             self.assertIn("standard", text)
             self.assertIn("默认只读", text)
-        self.assertIn('data-op="workspace-hybrid-link"', app)
+        # The same primary action now lives on the Vue service row, not a classic DOM button.
+        row = (ROOT / "web" / "src" / "ServiceRow.vue").read_text("utf-8")
+        self.assertIn("key: 'issue', label: '生成连接地址'", row)
+        self.assertIn("commands.issue = () => confirmWorkspaceConnection(b)", app)
+        self.assertIn("issueLink(b.id, true, connection.tools, connection.mode", app)
         self.assertIn("<summary>兼容连接</summary>", app)
         self.assertIn("<summary>高级兼容连接</summary>", app)
         self.assertIn("workspace_hybrid_link_tools", app)
@@ -367,11 +371,11 @@ class SourceSnapshotTests(unittest.TestCase):
     def test_release_naming_uses_runtime_version_and_shared_product(self):
         portable = load_tool("build_portable")
         smoke = load_tool("smoke_portable")
-        expected = "DeskPier-1.7.0"
+        expected = "DeskPier-1.8.0"
         self.assertEqual(self.module.PRODUCT_NAME, "DeskPier")
         self.assertEqual(portable.PRODUCT_NAME, "DeskPier")
         self.assertEqual(smoke.PRODUCT_NAME, "DeskPier")
-        self.assertEqual(portable.release_version(), "1.7.0")
+        self.assertEqual(portable.release_version(), "1.8.0")
         self.assertEqual(self.module.archive_name("source"), expected + "-source.zip")
         self.assertEqual(portable.archive_name("windows-x64"), expected + "-windows-x64.zip")
 
@@ -380,13 +384,20 @@ class SourceSnapshotTests(unittest.TestCase):
         self.assertLessEqual(required, set(self.module.MANIFEST))
         for name in self.module.MANIFEST:
             self.assertTrue((ROOT / name).is_file(), name)
-        self.assertLessEqual({'gateway/static/capture.js', 'gateway/workspace/terminal.py'}, set(self.module.SOURCES))
+        self.assertLessEqual({'gateway/static/capture.js', 'gateway/workspace/terminal.py',
+                              'gateway/tool_calls.py', 'gateway/skills.py', 'gateway/library.py',
+                              'web/build/overview.js'}, set(self.module.SOURCES))
 
     @staticmethod
     def required_sources():
         return {
             "gateway/static/capture.js",
             "gateway/static/gateway.ico",
+            "gateway/tool_calls.py",
+            "tests/test_tool_calls.py",
+            "tests/test_skills.py", "tests/test_library.py", "tests/test_library_guards.py",
+            "web/src/main.ts", "web/src/console/Library.vue", "web/package-lock.json",
+            "web/tests/check_panel.py", "web/tests/model.test.mjs",
             *(f"gateway/workspace/{module}.py" for module in (
                 "agent", "inspection", "discovery", "image", "running", "testjob", "toolcheck", "terminal", "command_log")),
             *(f"tests/test_workspace_{module}.py" for module in (
@@ -395,6 +406,7 @@ class SourceSnapshotTests(unittest.TestCase):
             "tools/build_portable.py",
             "tools/smoke_portable.py",
             "tests/test_workspace_chain.py",
+            "docs/使用指南.md",
             "docs/连续调用测试.md",
         }
 
@@ -413,7 +425,7 @@ class SourceSnapshotTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             archive_path = self.module.build(output)
         self.assertEqual(archive_path.parent, output)
-        self.assertEqual(archive_path.name, "DeskPier-1.7.0-source.zip")
+        self.assertEqual(archive_path.name, "DeskPier-1.8.0-source.zip")
         self.assertEqual(
             archive_path.with_suffix(".zip.sha256").read_text("ascii").split()[1], archive_path.name
         )

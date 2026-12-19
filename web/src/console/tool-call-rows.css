@@ -1,0 +1,286 @@
+/* Standalone styles for DeskPier normal MCP ToolCallRows.
+ * Imported by web/src/style.css; all selectors strictly use the .dp-call- prefix.
+ */
+
+.dp-call-list {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid #d8e4f3;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #16243d;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+
+.dp-call-empty {
+  margin: 0;
+  padding: 18px 14px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted, #576986);
+}
+
+.dp-call-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.dp-call-item {
+  min-width: 0;
+}
+
+.dp-call-item + .dp-call-item {
+  border-top: 1px solid #e5ebf3;
+}
+
+.dp-call-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: 'time name meta chevron';
+  align-items: center;
+  justify-content: initial;
+  gap: 8px 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dp-call-row:hover,
+.dp-call-item--open > .dp-call-row {
+  background: #f4f8ff;
+}
+
+.dp-call-row:active:not(:disabled) {
+  transform: none;
+}
+
+.dp-call-row:focus-visible {
+  outline: 2px solid var(--blue, #2358d7);
+  outline-offset: -2px;
+}
+
+.dp-call-time {
+  grid-area: time;
+  color: var(--muted, #576986);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.dp-call-name {
+  grid-area: name;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #203b64;
+  font: 600 13px/1.4 Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.dp-call-summary-meta {
+  grid-area: meta;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.dp-call-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #d5e0ee;
+  background: #eef2f7;
+  color: #4c5e7a;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.dp-call-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.dp-call-status--running {
+  background: #e8f0ff;
+  border-color: #bfd4f7;
+  color: #174cad;
+}
+
+.dp-call-status--completed {
+  background: #edf8f3;
+  border-color: #b7ddcd;
+  color: #08684d;
+}
+
+.dp-call-status--error {
+  background: #fdf1f2;
+  border-color: #f2c4c7;
+  color: #b83137;
+}
+
+.dp-call-status--interrupted {
+  background: #fff5e0;
+  border-color: #edd09c;
+  color: #8b4d09;
+}
+
+.dp-call-status--cancelled {
+  background: #eef2f7;
+  border-color: #d2dce9;
+  color: #4c5e7a;
+}
+
+.dp-call-status--revoked {
+  background: #fff0e6;
+  border-color: #efc3a6;
+  color: #9b4410;
+}
+
+.dp-call-duration {
+  min-width: 48px;
+  text-align: right;
+  color: var(--muted, #576986);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.dp-call-chevron {
+  grid-area: chevron;
+  width: 15px;
+  height: 15px;
+  color: var(--muted, #576986);
+  flex-shrink: 0;
+}
+
+.dp-call-chevron--open {
+  transform: rotate(180deg);
+  color: var(--blue, #2358d7);
+}
+
+.dp-call-detail {
+  padding: 10px 12px 12px;
+  border-top: 1px solid #e5ebf3;
+  background: #f7faff;
+  color: #203b64;
+  font-size: 13px;
+}
+
+.dp-call-dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.dp-call-dl dt { color: var(--muted); font-size: 12px; }
+.dp-call-dl dd { margin: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+
+.dp-call-chip {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 7px;
+  border: 1px solid #d5e1f2;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #254370;
+  font: 500 12px/1.4 Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dp-call-row {
+    transition: background-color 140ms ease;
+  }
+
+  .dp-call-chevron {
+    transition: transform 150ms ease, color 140ms ease;
+  }
+
+  .dp-call-status--running .dp-call-dot {
+    animation: dp-call-pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes dp-call-pulse {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dp-call-row,
+  .dp-call-chevron {
+    transition: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .dp-call-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'name name chevron'
+      'time meta chevron';
+    gap: 6px 8px;
+    min-height: 44px;
+    padding: 9px 10px;
+  }
+
+  .dp-call-summary-meta {
+    justify-content: flex-start;
+    gap: 5px 8px;
+  }
+
+  .dp-call-duration {
+    min-width: 0;
+    text-align: left;
+  }
+
+  .dp-call-detail {
+    padding: 9px 10px 11px;
+  }
+
+  .dp-call-dl {
+    gap: 6px 10px;
+  }
+}
+
+@media (forced-colors: active) {
+  .dp-call-row:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .dp-call-status {
+    border: 1px solid CanvasText;
+  }
+}

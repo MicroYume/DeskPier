@@ -1,0 +1,22 @@
+@import "tailwindcss" source(none);
+@import "./tool-permissions.css";
+@source "./*.vue";
+
+:host { display: block; min-width: 0; color: #16243d; }
+
+/* Chromium ignores @property registrations inside a shadow tree. Supply
+   the initial values used by this surface without touching the document. */
+@layer base {
+  *, ::before, ::after {
+    --tw-border-style: solid;
+    --tw-space-y-reverse: 0;
+    --tw-divide-y-reverse: 0;
+    --tw-shadow: 0 0 #0000;
+    --tw-inset-shadow: 0 0 #0000;
+    --tw-ring-shadow: 0 0 #0000;
+    --tw-inset-ring-shadow: 0 0 #0000;
+    --tw-ring-offset-shadow: 0 0 #0000;
+    --tw-ring-offset-width: 0px;
+    --tw-ring-offset-color: white;
+  }
+}

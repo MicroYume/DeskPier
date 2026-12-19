@@ -36,6 +36,7 @@ class Service(BaseModel):
     public_id: str | None = None
     public_handshake: bool | None = None
     workspace: Folder | None = None
+    aggregate: bool = False
     command: str | None = None
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
@@ -43,6 +44,7 @@ class Service(BaseModel):
     cwd: str | None = None
     # A sealed JSON import belongs to this Windows user. Legacy hand-written entries still work.
     sealed: str | None = None
+    fixed: str | None = Field(default=None, repr=False)  # Windows user DPAPI, never a raw URL
     adapter: Literal["standard", "xuexitong"] | None = None
     codex: str | None = None
     fingerprint: str | None = None
@@ -55,14 +57,16 @@ class Service(BaseModel):
     def allow_protocol_probe(self):
         # A workspace exposes only a static protocol response before authorization.
         # Keep existing stdio defaults, and preserve an explicit opt-out on save.
-        return self.workspace is not None if self.public_handshake is None else self.public_handshake
+        return (self.workspace is not None or self.aggregate) if self.public_handshake is None else self.public_handshake
 
     @model_validator(mode="after")
     def source(self):
-        if sum(map(bool, (self.command, self.codex, self.sealed, self.workspace))) != 1 or (
+        if sum(map(bool, (self.command, self.codex, self.sealed, self.workspace, self.aggregate))) != 1 or (
             self.codex and not self.fingerprint
         ):
             raise ValueError("配置需要一个有效的启动程序或导入引用")
+        if self.aggregate and (self.adapter != "standard" or self.allowed_tools):
+            raise ValueError("全局网关仅使用扩展库授权")
         if self.workspace and self.adapter != "standard":
             raise ValueError("工作区仅支持标准授权")
         if self.public:
@@ -70,14 +74,37 @@ class Service(BaseModel):
         return self
 
 
+class LibrarySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: list[str] = Field(default_factory=list)
+    skills: dict[str, dict[str, str]] = Field(default_factory=dict)
+    overrides: dict[str, dict[str, Literal["on", "off"]]] = Field(default_factory=dict)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     servers: dict[str, Service]
+    addresses: dict[str, str] = Field(default_factory=dict, repr=False)
+    library: LibrarySettings = Field(default_factory=LibrarySettings)
 
     @model_validator(mode="after")
     def names(self):
         if not all(VALID_ID.fullmatch(key) for key in self.servers):
             raise ValueError("服务标识只能使用英文字母、数字、下划线和短横线")
+        if sum(s.aggregate for s in self.servers.values()) > 1:
+            raise ValueError("只能有一个全局网关")
+        lib = self.library
+        keys = {"mcp:" + k for k, v in self.servers.items() if not v.workspace and not v.aggregate}
+        for name, record in lib.skills.items():
+            if (set(record) != {"name", "description", "sealed"} or record["name"] != name
+                    or not re.fullmatch(r"[a-z0-9-]{1,64}", name)):
+                raise ValueError("Skill 配置无效")
+            keys.add("skill:" + name)
+        if set(lib.enabled) - keys or any(
+            sid not in self.servers or not self.servers[sid].workspace or set(values) - keys
+            for sid, values in lib.overrides.items()
+        ):
+            raise ValueError("扩展引用无效，请检查服务与工作区标识")
         used = set(self.servers)
         for sid, service in self.servers.items():
             alias = service.public_id

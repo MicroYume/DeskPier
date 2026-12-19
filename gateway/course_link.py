@@ -101,7 +101,7 @@ class WorkspaceLink(TemporaryLink):
         "list_directory", "read_text", "search_text", "stat_path",
         "write_text", "edit_text", "draft_status", "draft_batch",
         "make_directory", "copy_file", "move_file", "trash_file", "request_status",
-        "find_files", "read_log", "task_checkpoint", "request_tool_check", "request_test_job", "request_image",
+        "find_files", "read_log", "task_checkpoint", "vision_probe", "request_tool_check", "request_test_job", "request_image",
         "request_screenshot", "request_shell",
     )
     HYBRID_REQUESTS = frozenset((
@@ -109,7 +109,8 @@ class WorkspaceLink(TemporaryLink):
         "request_screenshot", "request_shell",
     ))
 
-    def __init__(self, key, tools, mode="standard", advanced=False, *, continuous=False):
+    def __init__(self, key, tools, mode="standard", advanced=False, *, continuous=False, extra=(),
+                 fixed=False, external=False):
         super().__init__(key)
         if mode not in ("standard", "draft", "hybrid"):
             raise UserError("工作区临时地址模式无效。")
@@ -123,7 +124,15 @@ class WorkspaceLink(TemporaryLink):
         self.revision = 0
         self.draft = None
         self.log_folder = None
+        # One last transport event per blind-test channel, scoped to this link.
+        # Never hold the image, URL, credential, or answer here.
+        self.vision_probe = {}
         self.tools = tuple(tools)
+        self.fixed = fixed
+        if fixed:
+            self.expires = None
+        if external and fixed and self.tools and mode == "standard" and not advanced:
+            return  # stdio tool names are opaque, including names reserved by workspaces.
         if not self.tools or "request_tests" in self.tools:
             raise UserError("工作区临时地址需要可用工具，且不能包含旧版 request_tests。")
         if self.advanced and self.tools != self.ADVANCED_TOOLS:
@@ -139,7 +148,11 @@ class WorkspaceLink(TemporaryLink):
             ):
                 raise UserError("草稿模式需要读取及至少一种文本修改权限，不能增加其他工具。")
         if self.mode == "hybrid":
-            selected = set(self.tools)
+            if extra and (self.tools[-len(extra):] != tuple(extra) or any(
+                not (k.startswith("mcp_") or k in ("list_skills", "read_skill")) for k in extra
+            )):
+                raise UserError("扩展清单无效。")
+            selected = set(self.tools) - set(extra)
             requests = bool(selected.intersection(self.HYBRID_REQUESTS))
             if (
                 not set(self.ADVANCED_TOOLS) <= selected
@@ -164,7 +177,9 @@ class WorkspaceLink(TemporaryLink):
     def info(self):
         return {
             **super().info(),
+            **({"fixed": True} if self.fixed else {}),
             "max_minutes": self.MAX_MINUTES,
+            **({"vision_probe": dict(self.vision_probe)} if self.vision_probe and self.active and not self.expired() else {}),
             "mode": self.mode,
             "log_folder": self.log_folder.path if self.log_folder else None,
             "advanced": self.advanced,
@@ -173,3 +188,23 @@ class WorkspaceLink(TemporaryLink):
             "tools": list(self.tools),
             "changed_files": len(self.draft._entries) if self.mode in ("draft", "hybrid") and self.draft else 0,
         }
+
+
+class AddressLink(WorkspaceLink):
+    """A separate continuous approval context for each (address, workspace)."""
+    def __init__(self, route, backend, names):
+        super().__init__(route.item.key, names, fixed=True, continuous=True)
+        self.route = route
+        self.backend = backend
+        self.epoch = backend.run_epoch
+        self.active = self.seen = True
+        self.review_mode = 'full' if route.full else 'auto' if route.item.mode == 'auto' else 'ask'
+        self.elevation = self.nonce if route.full else None
+
+    def live(self):
+        b = self.backend
+        return (self.active and self.epoch == b.run_epoch and b.state == 'running'
+                and b.hub.backends.get(b.sid) is b and self.route.links.get(b.sid) is self)
+
+    def valid(self, backend):
+        return self.backend is backend and self.live() and self.route.valid()
