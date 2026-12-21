@@ -366,3 +366,26 @@ test('a stopped or unverified secondary stays associated but never counts as aut
   }
   assert.equal(viewWith('running', []).rows[0].authorized, true)
 })
+
+test('native Skill bindings require a Skill row and a public base for public status', () => {
+  const entry = { id: 'solo', name: 'Skill only', slug: 'solo', tail: '1234', workspaces: [], services: [],
+    skills: ['notes'], mode: 'ask', policy: 'manual', phase: 'active', top: [], full: false }
+  const addresses = { revision: 1, workspaces: [], services: [], skills: [], items: [entry] }
+  const skill = { workspace: null, public: false, skill: true }
+  const local = view(skill, { addresses, localAddressesOnly: true, base: null })
+  assert.deepEqual(local.rows[0].attached, ['Skill only'])
+  assert.equal(local.rows[0].remote, '仅本机地址')
+  assert.equal(local.authorized, 0)
+  assert.equal(view(skill, { addresses }).authorized, 1)
+  assert.deepEqual(view({ public: false }, { addresses }).rows[0].attached, [])
+})
+
+test('native fixed routes do not claim remote authorization before managed forwarding is ready', () => {
+  const item = { id:'a', name:'work', slug:'folder', tail:'abcd', services:[], skills:[], workspaces:['notes'], phase:'active', mode:'ask', top:[], full:false }
+  const addresses = { revision:3, workspaces:[], services:[], skills:[], items:[item] }
+  const data = mode => view({public:false}, {addresses, base:'configured', managedBase:true, tunnel:{mode}})
+  assert.equal(data('idle').authorized, 0)
+  assert.equal(data('idle').rows[0].remote, '等待转发')
+  assert.equal(data('starting').authorized, 0)
+  assert.equal(data('managed').authorized, 1)
+})

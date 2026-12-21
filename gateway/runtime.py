@@ -2,14 +2,12 @@
 
 import asyncio
 import hmac
-import os
 import secrets
 from collections import deque
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 
-from mcp import ClientSession, types
-from mcp.client.stdio import stdio_client
+from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
@@ -20,12 +18,15 @@ from .library import Library, ordinary
 from .fixed import FixedConnections
 from .addresses import Addresses
 from .address_route import AddressRoute
-from .skills import skill_call
+from .skills import RUN, skill_call
+from .skill_runner import prepare_script
 from .oauth import Grant
+from .stdio import GoCore, open_stdio
 from .tool_calls import ToolCallLog
 from .workspace import ApprovalWait, connection_tool, TOOLS, SCREEN, SHELL, STATUS, Workspace, draft_tool, settled
 from .workspace import permissions as workspace_permissions
 from .workspace import validate as workspace_validate
+from .workspace.go_scan import new_scanner
 from .workspace.screen import FrameRequest, screen_action
 
 # The SDK copies this task context into its per-POST stateless server.
@@ -34,6 +35,7 @@ transport_receive = ContextVar("transport_receive", default=None)
 
 
 SERVER_VERSION = "1.8.0"
+PING_INTERVAL = 15
 
 
 def call_source(public, token):
@@ -75,12 +77,44 @@ def failure(text):
     return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=text)])
 
 
+class _HTTPManager(StreamableHTTPSessionManager):
+    """Let accepted requests deliver their MCP error before SDK server teardown."""
+
+    def __init__(self, server):
+        super().__init__(server, stateless=True, json_response=True, max_request_body_size=1024 * 1024)
+        self._active_requests = 0
+        self._idle = asyncio.Event()
+
+    async def handle_request(self, scope, receive, send):
+        self._active_requests += 1
+        self._idle.clear()
+        try:
+            native = scope.get('extensions', {}).get('deskpier.tools')
+            if native and await native(self, scope, receive, send):
+                return
+            await super().handle_request(scope, receive, send)
+        finally:
+            self._active_requests -= 1
+            if not self._active_requests:
+                self._idle.set()
+
+    async def drain(self):
+        # Backend.check blocks new requests on EOF or stop. A slow client
+        # must not hold up restarting the service indefinitely.
+        if self._active_requests:
+            try:
+                await asyncio.wait_for(self._idle.wait(), 1)
+            except TimeoutError:
+                pass
+
+
 class Backend:
     def __init__(self, hub, sid):
         self.hub = hub
         self.sid = sid
         self.spec = hub.store.settings.servers[sid]
         self.run_epoch = 0
+        self.stdio_epoch = 0  # A revoked call cannot inherit a later re-enable.
         self.library_epoch = secrets.randbits(48)
         self.state = "stopped"
         self.error = ""
@@ -197,6 +231,7 @@ class Backend:
             "public_id": self.public_id,
             "title": self.spec.title or self.sid,
             "state": self.state,
+            "mcp_engine": getattr(self.session, "engine", None),
             "error": self.error,
             "enabled": self.spec.enabled,
             "public": bool(self.grant),
@@ -217,7 +252,7 @@ class Backend:
         }
 
     def check(self, public, token, *, discovery=False):
-        if self.state != "running" or not token:
+        if self.state != "running" or not token or getattr(self.session, "disconnected", False):
             return False
         if isinstance(token, AddressLink):
             return public and token.valid(self)
@@ -292,7 +327,9 @@ class Backend:
 
     async def call(self, name, arguments):
         public, token = caller.get()
-        if isinstance(token, WorkspaceLink) and (not self.check(public, token) or name not in token.tools):
+        # Named addresses bind Skills independently; their workspace grants only carry native tools.
+        check_name = SHELL if name == RUN and isinstance(token, AddressLink) else name
+        if isinstance(token, WorkspaceLink) and (not self.check(public, token) or check_name not in token.tools):
             if token.fixed:
                 self.log("固定连接拒绝调用")
                 return failure("固定连接尚未获准或权限已变化，请在本机核对固定连接。")
@@ -314,11 +351,14 @@ class Backend:
             return failure("临时地址只允许无参数调用 get_courses。")
         # A queued request must never acquire a stronger grant retroactively.
         epoch = self.library_epoch
+        stdio_epoch = self.stdio_epoch
         policy = self.workspace and self.workspace.access.policy(token)
         screen = self.workspace and self.workspace.screen
         async with self.serial:
             if name == SCREEN and self.workspace and screen is not self.workspace.screen:
                 return failure("共享窗口已变化，请重新调用。")
+            if stdio_epoch != self.stdio_epoch:
+                return failure("MCP 服务或工具权限已变化，请重新调用。")
             if epoch != self.library_epoch:
                 return failure("扩展权限已变化，请重新调用。")
             if self.workspace and policy != self.workspace.access.policy(token):
@@ -331,7 +371,7 @@ class Backend:
             response = await self.workspace.wait(response, public, token, transport_receive.get())
         except UserError as exc:
             return failure(str(exc))
-        if not self.check(public, token) or name not in token.tools:
+        if not self.check(public, token) or check_name not in token.tools:
             return failure("调用权限已撤销。")
         self.log("工作区等待结束")
         return response
@@ -346,6 +386,16 @@ class Backend:
         permitted = draft_link.tools if draft_link else self.allowed()
         if self.full_access(public, token):
             permitted = (SHELL, STATUS)
+        invocation = None
+        if self.workspace and name == RUN:
+            if (not self.check(public, token) or SHELL not in permitted or self.full_access(public, token)
+                    or (not isinstance(token, AddressLink) and RUN not in permitted)):
+                return failure("工作区未授权 Skill 脚本。")
+            try:
+                invocation = prepare_script(self, token, arguments)
+            except UserError as exc:
+                return failure(str(exc))
+            name, arguments = SHELL, {"command": invocation.preview}
         if not self.check(*caller.get()) or name not in permitted:
             self.log("拒绝未授权调用")
             return failure("该工具未获授权或服务已停止。")
@@ -366,7 +416,7 @@ class Backend:
                 )
             elif isinstance(token, WorkspaceLink):
                 workspace_validate(name, arguments)
-            result = await self.workspace.call(name, arguments, public, token)
+            result = await self.workspace.call(name, arguments, public, token, invocation=invocation)
         except UserError as exc:
             self.log("工作区操作未完成")
             if draft_link and not self.draft_check(draft_link, name):
@@ -408,7 +458,9 @@ class Backend:
             result, status = None, "interrupted"
             try:
                 if target is None:
-                    result = skill_call(self.hub.library.skills(self), route.tool.name, arguments)
+                    result = await asyncio.to_thread(
+                        skill_call, self.hub.library.skills(self), route.tool.name, arguments
+                    )
                 else:
                     result = await target.forward_tool(route.original, arguments, public, token, guard=authorized)
                 if not authorized():
@@ -438,11 +490,13 @@ class Backend:
         if arguments is None:
             arguments = {}
         source = call_source(public, token)
+        epoch = self.stdio_epoch
         handle = self.calls.begin(self.tools[name], arguments, source)
         status, response = "interrupted", None
         try:
             result = await self.session.call_tool(name, arguments, read_timeout_seconds=timedelta(seconds=120))
-            if not (guard() if guard else self.check(*caller.get())) or name not in self.allowed():
+            if (epoch != self.stdio_epoch or not (guard() if guard else self.check(*caller.get()))
+                    or name not in self.allowed()):
                 status = "revoked"
                 return failure("调用权限已撤销。")
             if uses_xuexitong(self.sid, self.spec):
@@ -481,9 +535,7 @@ class Backend:
             server.list_tools()(self.list_tools)
             # Backend validates its own inputs. The live allowlist takes priority over the SDK cache.
             server.call_tool(validate_input=False)(self.call)
-            manager = StreamableHTTPSessionManager(
-                server, stateless=True, json_response=True, max_request_body_size=1024 * 1024
-            )
+            manager = _HTTPManager(server)
             if self.workspace or self.spec.aggregate:
                 if self.workspace:
                     await asyncio.to_thread(self.workspace.journal.load)
@@ -495,28 +547,33 @@ class Backend:
                     await self.exit.wait()
                 return
             params = self.hub.store.params(self.spec)
-            with open(os.devnull, "w") as sink:  # noqa: ASYNC230 - platform null device for child stderr
-                async with (
-                    stdio_client(params, errlog=sink) as streams,
-                    ClientSession(*streams) as session,
-                    manager.run(),
-                ):
-                    await session.initialize()
-                    self.tools = await self.discover(session)
-                    self.tools_revision += 1
-                    self.session, self.mcp = session, manager
-                    self.state = "running"
-                    self.hub.library.source_changed(self)
-                    self.log("服务已启动")
-                    self.ready.set()
+            async with open_stdio(params, self.exit, self.hub.go_core) as session, manager.run():
+                tools = await self.discover(session)
+                if session.disconnected:
+                    raise ConnectionError
+                self.tools = tools
+                self.tools_revision += 1
+                self.session, self.mcp = session, manager
+                self.state = "running"
+                self.hub.library.source_changed(self)
+                self.log("服务已启动（Go）" if session.engine == "go" else "服务已启动")
+                self.ready.set()
+                try:
                     while not self.exit.is_set():
                         try:
-                            await asyncio.wait_for(self.exit.wait(), 15)
+                            await asyncio.wait_for(self.exit.wait(), PING_INTERVAL)
                         except TimeoutError:
-                            # Detect a child that exited without a final message. No automatic replay.
                             if not self.serial.locked():
                                 async with asyncio.timeout(10):
                                     await session.send_ping()
+                except Exception:  # noqa: BLE001 - strip transport details on ping failure
+                    self.log("服务连接检查中断")
+                finally:
+                    # A ping can fail while a later HTTP call is already in flight.
+                    session.interrupt()
+                    await manager.drain()
+                if session.disconnected:
+                    self.error = "MCP 服务意外断开，请检查后端再重启。"
         except UserError as exc:
             self.error = str(exc)
         except Exception:  # noqa: BLE001 - isolate failed stdio processes and SDK task groups
@@ -543,6 +600,8 @@ class Backend:
         if self.task and not self.task.done():
             return
         self.run_epoch += 1
+        if ordinary(self):
+            self.stdio_epoch += 1
         self.error, self.state = "", "starting"
         self.exit, self.ready = asyncio.Event(), asyncio.Event()
         self.task = asyncio.create_task(self.run(), name=self.sid)
@@ -570,10 +629,15 @@ class Backend:
             self.exit.set()
             if starting:
                 self.task.cancel()
+            elif self.session is not None:
+                self.session.interrupt()  # Also wake a health check waiting on a hung service.
             done, _ = await asyncio.wait([self.task], timeout=6)
             if not done:
                 self.task.cancel()
                 await asyncio.gather(self.task, return_exceptions=True)
+            if starting:
+                # A task cancelled before its first turn never runs its finally.
+                self.ready.set()
         self.error, self.state = "", "stopped"
 
     def permissions(self, names):
@@ -582,25 +646,27 @@ class Backend:
         if not isinstance(names, list) or not all(isinstance(n, str) and n in self.tools for n in names):
             raise UserError("工具清单已变动，请刷新。")
         old = self.spec.allowed_tools
-        self.spec.allowed_tools = (
-            workspace_permissions(names) if self.workspace else list(dict.fromkeys(names))
-        )
+        allowed = workspace_permissions(names) if self.workspace else list(dict.fromkeys(names))
+        if set(old) == set(allowed):
+            return
+        self.spec.allowed_tools = allowed
         try:
             self.hub.store.save()
         except OSError:
             self.spec.allowed_tools = old
             raise
+        if ordinary(self):
+            self.stdio_epoch += 1
         self.hub.addresses.revoke(self.hub.addresses.affected(self.sid))
         self.tools_revision += 1
         self.grant = None
         self.hub.release_tunnel()
         if self.workspace:
             self.workspace.invalidate()
-        if set(old) != set(self.spec.allowed_tools):
-            consumers = list(self.hub.library.consumers(self)) if ordinary(self) else []
-            self.hub.fixed.revoke_auto([self, *consumers])
-            if consumers:
-                self.hub.library.source_changed(self)
+        consumers = list(self.hub.library.consumers(self)) if ordinary(self) else []
+        self.hub.fixed.revoke_auto([self, *consumers])
+        if consumers:
+            self.hub.library.source_changed(self)
         self.log("工具授权已更新")
 
     def check_extension_revision(self, data):
@@ -739,7 +805,7 @@ class Backend:
                 await self.start()
                 if restore and generation == self.hub.fixed.generation:
                     await self.hub.fixed.restore_one(self)
-                if op == "restart" and generation == self.hub.fixed.generation:
+                if generation == self.hub.fixed.generation:
                     await self.hub.addresses.restore(self.sid)
             elif op == "private":
                 self.grant = None
@@ -948,6 +1014,8 @@ class Backend:
 class Hub:
     def __init__(self, store: Store, base=None):
         self.store, self.base = store, base
+        self.go_core = GoCore()
+        self.scanner = new_scanner()
         self.tunnel = None
         self.tray = None
         self.events = deque(maxlen=100)
@@ -1004,4 +1072,8 @@ class Hub:
 
     async def close(self):
         self.disconnect_all()
-        await asyncio.gather(*(b.stop() for b in self.backends.values()))
+        try:
+            await asyncio.gather(*(b.stop() for b in self.backends.values()))
+        finally:
+            if self.scanner is not None:
+                await asyncio.to_thread(self.scanner.close)

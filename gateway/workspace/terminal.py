@@ -9,12 +9,11 @@ from dataclasses import dataclass
 
 from ..config import UserError
 from ..course_link import AddressLink, WorkspaceLink
-from .testjob import run_process
+from .testjob import OUTPUT_LIMIT, run_process
 from .toolcheck import POWERSHELL
 
 SHELL = 'request_shell'
 SCREEN = 'request_screenshot'
-OUTPUT_LIMIT = 32768
 TIMEOUT = 120
 PREAMBLE = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n'
 COMMAND_LIMIT = 8192

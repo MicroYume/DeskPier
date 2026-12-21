@@ -6,6 +6,7 @@ import secrets
 from time import time
 
 from .config import UserError
+from .skills import RUN, SKILL_READ_TOOLS
 
 
 PROGRESS_STEPS = ("waiting", "reached", "initialize", "initialized", "listed", "active")
@@ -17,9 +18,13 @@ OBSERVED_METHODS = frozenset((
 POST_RETRY_SUCCESS = frozenset(("POST initialize", "POST notifications/initialized"))
 
 
+def capability_digest(key):
+    return hashlib.sha256(key.encode()).digest()
+
+
 class TemporaryLink:
     def __init__(self, key):
-        self.digest = hashlib.sha256(key.encode()).digest()
+        self.digest = capability_digest(key)
         self.nonce = secrets.token_hex(12)  # Admin UI race guard, never accepted as a credential.
         self.seen = False
         self.active = False
@@ -59,7 +64,7 @@ class TemporaryLink:
             self._progress = progress
 
     def matches(self, key):
-        return hmac.compare_digest(self.digest, hashlib.sha256(key.encode()).digest())
+        return hmac.compare_digest(self.digest, capability_digest(key))
 
     def expired(self):
         return self.expires is not None and time() >= self.expires
@@ -149,7 +154,8 @@ class WorkspaceLink(TemporaryLink):
                 raise UserError("草稿模式需要读取及至少一种文本修改权限，不能增加其他工具。")
         if self.mode == "hybrid":
             if extra and (self.tools[-len(extra):] != tuple(extra) or any(
-                not (k.startswith("mcp_") or k in ("list_skills", "read_skill")) for k in extra
+                not (k.startswith("mcp_") or k in SKILL_READ_TOOLS
+                     or (k == RUN and "request_shell" in self.tools)) for k in extra
             )):
                 raise UserError("扩展清单无效。")
             selected = set(self.tools) - set(extra)

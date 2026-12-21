@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
@@ -151,7 +152,9 @@ url = "https://example.test/DO_NOT_SHARE"
         ready = asyncio.Event()
         self.task = asyncio.create_task(serve(self.hub, socks, ready.set))
         await asyncio.wait_for(ready.wait(), 6)
-        self.client = httpx.AsyncClient(timeout=40, trust_env=False)
+        # Browser steps can idle the separate test client across the server's
+        # five-second keep-alive boundary. Retire its connection first.
+        self.client = httpx.AsyncClient(timeout=40, trust_env=False, limits=httpx.Limits(keepalive_expiry=2))
         self.host = {"Host": urlsplit(BASE).netloc}
         self.key = self.hub.backends["demo"].local_token
 
@@ -181,6 +184,75 @@ url = "https://example.test/DO_NOT_SHARE"
         if status == 200:
             return r.json()["result"]
         return r
+
+    async def start_stdio_probe(self):
+        backend = self.hub.backends['demo']
+        work = self.store.path.parent
+        backend.spec.args = ['-I', '-B', str(ROOT / 'tests/fixtures/stdio_probe.py')]
+        backend.spec.cwd = str(work)
+        backend.spec.allowed_tools = ['echo']
+        await self.api('start')
+        return backend, work
+
+    async def test_stdio_stop_interrupts_http_without_losing_response(self):
+        async with asyncio.timeout(15):
+            backend, work = await self.start_stdio_probe()
+            call = asyncio.create_task(self.rpc('tools/call', {'name': 'echo', 'arguments': {'mode': 'hold'}}))
+            try:
+                while 'echo' not in (work / 'events').read_text().splitlines():
+                    await asyncio.sleep(.01)
+                await self.api('stop')
+                self.assertEqual(backend.state, 'stopped')
+                result = await asyncio.wait_for(call, 2)
+                self.assertTrue(result['isError'])
+                self.assertNotIn('structuredContent', result)
+            finally:
+                (work / 'release').touch()
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+
+    async def test_stdio_ping_failure_drains_an_accepted_tool_request(self):
+        ping, fail = asyncio.Event(), asyncio.Event()
+
+        async def delayed_failure(session):
+            ping.set()
+            await fail.wait()
+            raise ConnectionError('PRIVATE_PING')
+
+        with patch('gateway.runtime.PING_INTERVAL', .02), patch('gateway.stdio.StdioSession.send_ping', delayed_failure):
+            async with asyncio.timeout(15):
+                backend, work = await self.start_stdio_probe()
+                await asyncio.wait_for(ping.wait(), 3)
+                call = asyncio.create_task(self.rpc('tools/call', {'name': 'echo', 'arguments': {'mode': 'hold'}}))
+                try:
+                    while 'echo' not in (work / 'events').read_text().splitlines():
+                        await asyncio.sleep(.01)
+                    fail.set()
+                    result = await asyncio.wait_for(call, 3)
+                    self.assertTrue(result['isError'])
+                    self.assertEqual(result['content'][0]['text'], '调用中断，请检查服务状态。')
+                    await asyncio.wait_for(asyncio.shield(backend.task), 6)
+                    self.assertEqual(backend.state, 'error')
+                    self.assertNotIn('PRIVATE_PING', backend.error)
+                finally:
+                    fail.set()
+                    (work / 'release').touch()
+                    call.cancel()
+                    await asyncio.gather(call, return_exceptions=True)
+
+    async def test_stdio_crash_returns_mcp_error_before_disconnect(self):
+        async with asyncio.timeout(15):
+            backend, work = await self.start_stdio_probe()
+            failed = await self.rpc('tools/call', {'name': 'echo', 'arguments': {'mode': 'crash'}})
+            self.assertTrue(failed['isError'])
+            self.assertEqual(failed['content'][0]['text'], '调用中断，请检查服务状态。')
+            await asyncio.wait_for(backend.task, 5)
+            self.assertEqual(backend.state, 'error')
+            await self.rpc(status=401)
+            await self.api('restart')
+            self.assertEqual((work / 'events').read_text().splitlines().count('echo'), 1)
+            result = await self.rpc('tools/call', {'name': 'echo', 'arguments': {'ok': 1}})
+            self.assertEqual(result['structuredContent']['arguments'], {'ok': 1})
 
     async def test_official_http_client_and_cursor(self):
         await self.api("start")
@@ -1813,7 +1885,10 @@ url = "https://example.test/DO_NOT_SHARE"
     async def test_probe_and_startup_settings(self):
         await self.api("probe", status=409)
         await self.api("start")
-        probe = await self.api("probe")
+        # The plain loopback handshake must not read a CA bundle on the shared event loop.
+        with patch('ssl.create_default_context', wraps=ssl.create_default_context) as load_roots:
+            probe = await self.api("probe")
+            load_roots.assert_not_called()
         self.assertEqual(probe, {"protocol": "2025-11-25", "count": 2})
         self.assertNotIn("工具调用完成", str(self.hub.events))
         await self.api("autostart", enabled=True)

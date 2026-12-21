@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Check,
@@ -76,6 +77,10 @@ export type AddressChange = {
 }
 
 const props = defineProps<{
+  native?: boolean
+  copyLocal?: (id: string, revision: number) => Promise<void>
+  probeAddress?: (id: string, revision: number) => Promise<void>
+  routeStatus?: string
   snapshot: AddressSnapshot
   busy: boolean
   run: (change: AddressChange) => Promise<string | boolean>
@@ -274,7 +279,7 @@ const validationError = computed(() => {
   const name = form.name.trim()
   if (!name) return '请输入固定地址名称。'
   const slug = form.slug.trim()
-  if (slug.length > 0) {
+  if (slug.length > 0 && !(props.native && editorMode.value === 'edit' && slug === editorOriginalSlug.value)) {
     if (!SLUG_RE.test(slug)) {
       return '短路径须以小写英文字母起头，仅含小写字母、数字或短横线，长度 1–32 位。'
     }
@@ -303,7 +308,7 @@ const validationError = computed(() => {
   return ''
 })
 
-// Guard open editor against stale revisions; note add-workspace keeps revision unchanged.
+// In the native host a successful workspace creation advances the shared revision.
 watch(
   () => props.snapshot.revision,
   (nextRev) => {
@@ -408,6 +413,15 @@ function openCreate(source?: AddressItem): void {
   focusEditor()
 }
 
+function openFor(ids: string[]) {
+  if (locked.value) return
+  openCreate()
+  form.workspaces = ids.filter(id => props.snapshot.workspaces.some(w => w.id === id))
+  form.services = ids.filter(id => props.snapshot.services.some(s => s.id === id))
+  form.skills = ids.filter(id => props.snapshot.skills.some(s => s.id === id))
+}
+defineExpose({ openFor, openEdit })
+
 function openEdit(item: AddressItem): void {
   if (locked.value) return
   resetFormDefaults()
@@ -476,6 +490,11 @@ async function handleAddWorkspace(): Promise<void> {
     revision: props.snapshot.revision,
   })
   if (typeof result === 'string' && result.length > 0) {
+    await nextTick()
+    if (props.native && props.snapshot.revision === editorRevision.value + 1 && props.snapshot.workspaces.some(w => w.id === result)) {
+      editorRevision.value = props.snapshot.revision
+      editorStale.value = false
+    }
     if (!form.workspaces.includes(result) && form.workspaces.length < MAX_GROUP_ITEMS) {
       form.workspaces = [...form.workspaces, result]
     }
@@ -689,7 +708,7 @@ function formatReviewSummary(item: AddressItem): string {
         <div class="dp-addr-summary-line">
           <h2 class="dp-addr-heading">地址与权限</h2>
           <span class="dp-addr-count-pill">
-            {{ snapshot.items.length }} 条 · {{ activeCount }} 条生效
+            {{ snapshot.items.length }} 条 · {{ activeCount }} 条{{ native ? '启用' : '生效' }}
           </span>
           <span v-if="locked" class="dp-addr-busy-pill" role="status" aria-live="polite">
             <LoaderCircle class="dp-addr-icon dp-addr-spin" aria-hidden="true" />
@@ -1146,7 +1165,7 @@ function formatReviewSummary(item: AddressItem): string {
                       <code v-if="skill.id !== skill.title" class="dp-addr-code" dir="ltr">{{ skill.id }}</code>
                     </span>
                     <span v-if="skill.missing" class="dp-addr-tag dp-addr-tag--warn">已移除</span>
-                    <span v-else-if="!skill.running" class="dp-addr-tag dp-addr-tag--muted">未启用</span>
+                    <span v-else-if="!skill.running" class="dp-addr-tag dp-addr-tag--muted">{{ native ? '未运行' : '未启用' }}</span>
                   </label>
                 </li>
               </ul>
@@ -1225,7 +1244,7 @@ function formatReviewSummary(item: AddressItem): string {
               <strong>完整访问重启偏好</strong>
             </div>
             <p class="dp-addr-full-note">
-              保存时需在本机确认。完整访问仅适用于已启用的工具；如需 PowerShell，请先在本地工作区启用「申请终端命令」。暂停或重启都会结束本次完整访问。
+              保存时需在本机确认。完整访问仅适用于已启用的工具；如需 PowerShell，请先在本地工作区启用「{{ native ? '运行终端命令' : '申请终端命令' }}」。暂停或重启都会结束本次完整访问。
             </p>
             <div class="dp-addr-full-options">
               <label class="dp-addr-radio-inline">
@@ -1286,7 +1305,7 @@ function formatReviewSummary(item: AddressItem): string {
               />
               <span class="dp-addr-radio-copy">
                 <strong>自动恢复</strong>
-                <small>重启后自动恢复转发与常规权限，不自动恢复完整访问</small>
+                <small>{{ native ? '重启后恢复地址与常规权限，需另行开启转发。完整访问需重新确认。' : '重启后自动恢复转发与常规权限，不自动恢复完整访问' }}</small>
               </span>
             </label>
           </div>
@@ -1373,8 +1392,8 @@ function formatReviewSummary(item: AddressItem): string {
               <div class="dp-addr-identity">
                 <div class="dp-addr-name-line">
                   <strong class="dp-addr-name">{{ item.name }}</strong>
-                  <span class="dp-addr-phase" :class="`dp-addr-phase--${item.phase}`">
-                    {{ phaseLabels[item.phase] }}
+                  <span class="dp-addr-phase" :class="`dp-addr-phase--${item.phase === 'active' && routeStatus ? 'offline' : item.phase}`">
+                    {{ item.phase === 'active' && routeStatus ? routeStatus : phaseLabels[item.phase] }}
                   </span>
                   <span v-if="item.phase === 'active' && item.unavailable?.length" class="dp-addr-tag dp-addr-tag--warn">
                     {{ item.unavailable.length }} 项资源暂不可用
@@ -1413,7 +1432,11 @@ function formatReviewSummary(item: AddressItem): string {
               >
                 <Check v-if="copiedId === item.id" class="dp-addr-icon" aria-hidden="true" />
                 <Copy v-else class="dp-addr-icon" aria-hidden="true" />
-                <span>{{ copiedId === item.id ? '已复制' : '复制地址' }}</span>
+                <span>{{ copiedId === item.id ? '已复制' : copyLocal ? '复制公网 HTTPS' : '复制地址' }}</span>
+              </button>
+              <button v-if="copyLocal" type="button" class="dp-addr-btn dp-addr-btn--sm" :disabled="locked"
+                @click="copyLocal(item.id, snapshot.revision)">
+                <Copy class="dp-addr-icon" aria-hidden="true" />复制本机 HTTP
               </button>
 
               <button
@@ -1455,6 +1478,10 @@ function formatReviewSummary(item: AddressItem): string {
             </p>
 
             <div class="dp-addr-row-manage" role="group" :aria-label="`${item.name} 管理操作`">
+              <button v-if="probeAddress" type="button" class="dp-addr-btn dp-addr-btn--xs dp-addr-btn--subtle"
+                :disabled="locked" @click="probeAddress(item.id, snapshot.revision)">
+                <Activity class="dp-addr-icon-xs" aria-hidden="true" />检查连接
+              </button>
               <button
                 v-if="item.workspaces.length > 0 && item.mode === 'full' && item.phase === 'active' && !item.full"
                 type="button"
@@ -1513,7 +1540,7 @@ function formatReviewSummary(item: AddressItem): string {
           <div v-if="isStatsOpen(item.id)" class="dp-addr-stats" role="region" :aria-label="`${item.name} 统计详情`">
             <dl class="dp-addr-kpi-grid">
               <div class="dp-addr-kpi">
-                <dt class="dp-addr-kpi-label">本次网关运行累计调用</dt>
+                <dt class="dp-addr-kpi-label">{{ native ? '最近 50 次网关调用中' : '本次网关运行累计调用' }}</dt>
                 <dd class="dp-addr-kpi-value">{{ item.count }} 次</dd>
               </div>
               <div class="dp-addr-kpi">

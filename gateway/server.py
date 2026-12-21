@@ -60,20 +60,32 @@ async def serve(hub, sockets, on_ready=None):
         route = image if scope.get("path") in ("/api/approve-image", "/api/screen-frame") else normal
         await route(scope, receive, send)
 
-    apps = [
-        Transport(hub, port=local),
-        limited_panel,
-        Transport(hub, public=True),
-    ]
-    servers = [listener(app) for app in apps]
-    tasks = [asyncio.create_task(s.serve(sockets=[sock])) for s, sock in zip(servers, sockets)]
+    private, public = Transport(hub, port=local), Transport(hub, public=True)
+    servers, tasks = [], []
     starts = []
     stop = asyncio.create_task(hub.shutdown.wait())
+    front = None
     try:
+        endpoints = [(limited_panel, sockets[1])]
+        if os.name == 'nt' and os.environ.get('DESKPIER_MCP_ENGINE') == 'go':
+            from .go_http import GoHTTP
+
+            front = hub.http_front = GoHTTP(private, public)
+            await front.start(sockets[0], sockets[2])
+            tasks.append(front.reader)
+            hub.log('gateway', 'MCP 监听已启动（Go）')
+        else:
+            endpoints.extend([(private, sockets[0]), (public, sockets[2])])
+        for app, sock in endpoints:
+            server = listener(app)
+            servers.append(server)
+            tasks.append(asyncio.create_task(server.serve(sockets=[sock])))
         while not all(s.started for s in servers):
             if any(t.done() for t in tasks):
                 raise RuntimeError("监听失败")
             await asyncio.sleep(0.03)
+        if any(t.done() for t in tasks):
+            raise RuntimeError('监听失败')
         if on_ready:
             on_ready()
         starts = [
@@ -98,6 +110,8 @@ async def serve(hub, sockets, on_ready=None):
         stop.cancel()
         for task in starts:
             task.cancel()
+        if front:
+            await front.close()
         await asyncio.gather(*tasks, *starts, stop, return_exceptions=True)
         await hub.close()
         for sock in sockets:

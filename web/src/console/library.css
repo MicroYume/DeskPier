@@ -301,6 +301,9 @@
   word-break: break-word;
 }
 
+.dp-library-manage { max-width: 100%; min-width: 0; }
+.dp-library-manage:hover .dp-library-code { color: #255bdd; text-decoration: underline; }
+
 .dp-library-code--strong {
   font-weight: 650;
 }

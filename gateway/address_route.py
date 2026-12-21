@@ -1,17 +1,17 @@
 """Independent grants per address; only the primary workspace gates the route."""
+import asyncio
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from time import monotonic, time
 
 from mcp import types
 from mcp.server.lowlevel import Server
-from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 from .config import UserError, digest
 from .course_link import AddressLink
 from .fixed import identity
 from .library import alias, ordinary
-from .skills import skill_call, skill_tools
+from .skills import RUN, SKILL_READ_TOOLS, skill_call, skill_tools
 from .workspace import TOOLS, connection_tool, permissions, result
 
 
@@ -157,7 +157,14 @@ class AddressRoute:
                 self.tools[key] = original.model_copy(update={'name': key,
                     'description': f'[{b.public_id}] {original.description or ""}'})
                 self.upstream[key] = (b, name)
-        self.tools.update({t.name: t for t in skill_tools(self.skills)})
+        executable = [sid for sid, link in self.links.items() if 'request_shell' in link.tools]
+        for tool in skill_tools(self.skills, shell=bool(executable)):
+            if tool.name == RUN:
+                schema = tool.inputSchema
+                schema['properties']['workspace'] = {'type': 'string', 'enum': executable}
+                if item.workspaces[0] not in executable:
+                    schema['required'].append('workspace')
+            self.tools[tool.name] = tool
 
     def valid(self):
         hub = self.registry.hub
@@ -193,12 +200,18 @@ class AddressRoute:
                 if not authorized():
                     raise UserError('MCP 服务授权已撤销。')
                 return await b.forward_tool(original, args, True, self, guard=authorized)
-        if name in ('list_skills', 'read_skill'):
-            return skill_call(self.skills, name, args)
+        if name in SKILL_READ_TOOLS:
+            # Unpacking a library can involve many DPAPI calls. Recheck the exact
+            # snapshot after yielding: removing a Skill can keep the route alive.
+            selected = self.skills
+            response = await asyncio.to_thread(skill_call, selected, name, args)
+            if selected is not self.skills or not self.valid():
+                raise UserError('Skill 授权已变化，请重新调用。')
+            return response
         args = dict(args)
         sid = args.pop('workspace', self.item.workspaces[0] if self.item.workspaces else None)
         link = self.links.get(sid) if isinstance(sid, str) else None
-        if link is None or name not in link.tools:
+        if link is None or ('request_shell' if name == RUN else name) not in link.tools:
             raise UserError('该工作区未授权此工具。请用 list_workspaces 查看可用范围。')
         guard = caller.set((True, link))
         try:
@@ -230,11 +243,10 @@ class AddressRoute:
     async def handle_request(self, scope, receive, send):
         # Stateless SDK managers have a single run() lifetime. A request owns its manager,
         # so revocation never leaves a background SDK task or stale tool cache behind.
-        from .runtime import SERVER_VERSION
+        from .runtime import SERVER_VERSION, _HTTPManager
         server = Server(self.item.slug, version=SERVER_VERSION)
         server.list_tools()(self.list_tools)
         server.call_tool(validate_input=False)(self.call)
-        manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True,
-                                               max_request_body_size=1024 * 1024)
+        manager = _HTTPManager(server)
         async with manager.run():
             await manager.handle_request(scope, receive, send)

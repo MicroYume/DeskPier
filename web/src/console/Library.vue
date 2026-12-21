@@ -16,7 +16,7 @@ import {
 export type LibrarySnapshot = {
   revision: number
   services: { id: string; title: string; enabled: boolean; running: boolean; count: number }[]
-  skills: { name: string; description: string; enabled: boolean }[]
+  skills: { name: string; description: string; enabled: boolean; package?: boolean; python?: boolean }[]
   overrides: Record<string, Record<string, 'on' | 'off'>>
   gateway: string | null
 }
@@ -33,12 +33,14 @@ const MAX_SKILL_BYTES = 48 * 1024
 const props = defineProps<{
   snapshot: LibrarySnapshot
   workspace?: string
+  native?: boolean
   section?: 'all' | 'skills'
   demo?: boolean
   busy: boolean
 }>()
 
 const emit = defineEmits<{
+  manage: [name: string]
   change: [payload: LibraryChange, onSaved?: () => void]
 }>()
 
@@ -206,16 +208,19 @@ function requestSet(
   // authorizations and discard unapplied drafts; require concise in-component confirmation.
   if (currentlyEffective !== nextEffective) {
     const actionVerb = nextEffective ? '启用' : '关闭'
-    const scopeHint = isWorkspaceMode.value
+    const scopeHint = props.native
+      ? '本机工作区的变更不修改固定地址，固定地址中的资源需单独管理。'
+      : isWorkspaceMode.value
       ? '调整当前工作区的生效能力会断开受影响的公网授权，未应用的草稿可能丢失。'
       : '调整全局开关会断开受影响的公网授权，继承此项的工作区未应用草稿可能丢失。'
-    const risk = key.startsWith('mcp:') ? '第三方工具按自身权限运行。' : '连接方可以读取这份 Skill 的全文。'
+    const risk = key.startsWith('mcp:') ? '第三方工具按自身权限运行。' : '连接方可读取 Skill 和配套文本。在有终端权限的工作区，Python 脚本按终端审核模式运行。'
     openConfirm({
       revision: props.snapshot.revision,
       workspace: props.workspace,
       section: activeSection.value,
       title: `确认${actionVerb}「${label}」？`,
-      detail: (nextEffective ? risk : '') + scopeHint,
+      detail: (props.native && mode === 'on' && key.startsWith('skill:') ? '同时启动本机 Skill 文件服务，不执行脚本。' : '')
+        + (nextEffective ? risk : '') + scopeHint,
       confirmLabel: `确认${actionVerb}`,
       payload,
     })
@@ -356,7 +361,8 @@ function submitImport(): void {
           </span>
         </div>
         <p class="dp-library-subtitle">
-          全局启用后，各工作区默认继承。单独连接全局入口不开放工作区工具，第三方 MCP 仍按自身权限运行。
+          <template v-if="native">本机工作区默认继承全局设置。新建固定地址时可带入当前选择，已有地址独立管理。</template>
+          <template v-else>全局启用后，各工作区默认继承。单独连接全局入口不开放工作区工具，第三方 MCP 仍按自身权限运行。</template>
         </p>
       </div>
       <div class="dp-library-hero-actions">
@@ -368,7 +374,7 @@ function submitImport(): void {
           @click="emitSafe({ action: 'create' })"
         >
           <FolderPlus class="dp-library-icon" aria-hidden="true" />
-          <span>创建全局入口</span>
+          <span>{{ native ? '用全局扩展创建固定地址' : '创建全局入口' }}</span>
         </button>
         <button
           v-else
@@ -584,7 +590,11 @@ function submitImport(): void {
         <li v-for="skill in filteredSkills" :key="skill.name" class="dp-library-item">
           <div class="dp-library-item-info">
             <div class="dp-library-item-title-row">
-              <code class="dp-library-code dp-library-code--strong" dir="ltr">{{ skill.name }}</code>
+              <button v-if="native && !isWorkspaceMode" type="button" class="dp-library-manage" :disabled="busy"
+                :aria-label="`管理 Skill 服务 ${skill.name}`" title="管理服务" @click="emit('manage', skill.name)">
+                <code class="dp-library-code dp-library-code--strong" dir="ltr">{{ skill.name }}</code>
+              </button>
+              <code v-else class="dp-library-code dp-library-code--strong" dir="ltr">{{ skill.name }}</code>
               <span
                 class="dp-library-badge"
                 :class="
@@ -597,6 +607,7 @@ function submitImport(): void {
               </span>
             </div>
             <p class="dp-library-item-desc">
+              <strong v-if="skill.package">{{ skill.python ? '含 Python 脚本' : '本机包' }} · </strong>
               {{ skill.description }}
               <span v-if="isWorkspaceMode" class="dp-library-override-note">
                 · {{ getWorkspaceModeNote(skillKey(skill.name), skill.enabled) }}

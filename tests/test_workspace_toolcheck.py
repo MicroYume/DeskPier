@@ -60,6 +60,7 @@ class ToolCheckTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertNotIn(str(root), str(found))
 
+    @patch.dict(os.environ, {"DESKPIER_MCP_ENGINE": "python"})
     def test_environment_is_bounded_and_cannot_change_fixed_command(self):
         root = temp(self)
         before = preview()
@@ -152,6 +153,7 @@ class ToolCheckTests(unittest.TestCase):
                     found = check_tools()
         self.assertEqual(found["tools"], {name: name != "python" for name in EXPECTED})
 
+    @patch.dict(os.environ, {"DESKPIER_MCP_ENGINE": "python"})
     def test_handles_pin_candidates_and_close_after_return_or_timeout(self):
         root = temp(self)
         candidate = root / "python.exe"
@@ -179,6 +181,7 @@ class ToolCheckTests(unittest.TestCase):
                     check_tools()
         candidate.unlink()
 
+    @patch.dict(os.environ, {"DESKPIER_MCP_ENGINE": "python"})
     def test_process_errors_bad_output_and_timeout_have_one_fixed_error(self):
         failures = [
             OSError("private operating system detail"),
@@ -205,6 +208,74 @@ class ToolCheckTests(unittest.TestCase):
                 messages.append(str(caught.exception))
                 self.assertNotIn("private", str(caught.exception))
         self.assertEqual(len(set(messages)), 1)
+
+    @unittest.skipUnless(os.environ.get("DESKPIER_MCP_ENGINE") == "go", "Windows Go job")
+    def test_go_check_uses_the_reviewed_command_and_only_pinned_candidates(self):
+        from gateway.workspace import go_job
+
+        root = temp(self)
+        marker = root / "unexpected.txt"
+        candidate = root / "npm.cmd"
+        candidate.write_text(f'@echo off\r\necho executed>"{marker}"\r\n', "utf8")
+        system32 = Path(os.environ["SystemRoot"]) / "System32"
+        paths = [r"\\server\share", ".", "relative", str(root)]
+        for n in range(67):
+            folder = root / str(n)
+            folder.mkdir()
+            (folder / "git.exe").write_text("never run", "utf8")
+            paths.append(str(folder))
+        env = {"PATH": os.pathsep.join(paths), "PRIVATE_SECRET": "must-not-pass",
+               "GATEWAY_TOOLCHECK_CANDIDATES": r"python|C:\unrelated.exe"}
+        real = go_job.run
+
+        def inspect_locked(*args, **kwargs):
+            with self.assertRaises(OSError):
+                candidate.unlink()
+            return real(*args, **kwargs)
+
+        with patch.dict(os.environ, env), patch.object(go_job, "run", side_effect=inspect_locked) as run:
+            with patch("gateway.workspace.toolcheck.subprocess.run", side_effect=AssertionError("bypassed Go")):
+                command = preview()
+                run.assert_not_called()
+                found = check_tools()
+        run.assert_called_once()
+        cwd, cancel, argv, child_env, timeout, capture = run.call_args.args
+        self.assertEqual(Path(cwd), system32)
+        self.assertFalse(cancel.is_set())
+        self.assertEqual(subprocess.list2cmdline(argv), command)
+        self.assertEqual(timeout, 10)
+        self.assertIs(capture, True)
+        self.assertEqual(child_env["PATH"], str(system32))
+        self.assertEqual(child_env["PSModulePath"], str(system32 / "WindowsPowerShell/v1.0/Modules"))
+        self.assertNotIn("PRIVATE_SECRET", child_env)
+        self.assertEqual(child_env["GATEWAY_TOOLCHECK_CANDIDATES"].split(os.pathsep),
+                         [f"npm|{candidate}", *(f"git|{root / str(n) / 'git.exe'}" for n in range(63))])
+        self.assertEqual(found, {"tools": {name: name in ("npm", "git") for name in FILES}})
+        self.assertFalse(marker.exists())
+        candidate.unlink()  # released after the helper exits
+
+    @unittest.skipUnless(os.environ.get("DESKPIER_MCP_ENGINE") == "go", "Windows Go job")
+    def test_go_check_never_retries_or_exposes_partial_output(self):
+        from gateway.workspace import go_job, toolcheck
+
+        root = temp(self)
+        candidate = root / "node.exe"
+        output = "".join(f"{name}=false\n" for name in FILES)
+        ok = dict(status="completed", exit_code=0, output=output, truncated=False)
+        cases = [OSError("PRIVATE"), UserError("PRIVATE"), RuntimeError("PRIVATE"),
+                 {"status": "timed_out"}, {"status": "cancelled"},
+                 dict(ok, truncated=True), dict(ok, exit_code=1), dict(ok, output="python=true\n"),
+                 dict(ok, output=output + "PRIVATE\n")]
+        for index, case in enumerate(cases):
+            with self.subTest(index=index), patch.dict(os.environ, {"PATH": str(root)}):
+                candidate.write_text("not executed", "utf8")
+                with patch.object(go_job, "run", side_effect=[case]) as run, patch("subprocess.run") as legacy:
+                    with self.assertRaises(UserError) as caught:
+                        check_tools()
+                    self.assertEqual(str(caught.exception), toolcheck.ERROR)
+                    run.assert_called_once()
+                    legacy.assert_not_called()
+                candidate.unlink()
 
 
 if __name__ == "__main__":

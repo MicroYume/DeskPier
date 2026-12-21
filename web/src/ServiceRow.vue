@@ -215,7 +215,7 @@ const expiry = computed(() => {
         v-if="editing && hasPermissionsEditor && service.permissions && host.setTools"
         :service-id="service.id"
         :title="service.title"
-        :snapshot="service.permissions"
+        :snapshot="service.permissions" :native="host.native"
         :running="service.state === 'running'"
         :busy="busy"
         @save="host.setTools"

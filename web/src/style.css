@@ -2,6 +2,7 @@
 @import './console/fixed-connection.css';
 @import './console/addresses.css';
 @import './console/library.css';
+@import './console/local-skills.css';
 @import './console/tool-call-rows.css';
 
 :host {
@@ -303,3 +304,19 @@ input::-webkit-search-cancel-button { display: none; }
   main { padding-bottom: 78px; }
 }
 @media (max-width:710px) { nav { grid-template-columns: repeat(4,minmax(0,1fr)); } }
+
+.heading + .dp-local-root { margin-top: 18px; }
+.dp-local-root + .dp-library-root { margin-top: 14px; }
+
+@media (min-width: 921px) {
+  .native .gateway-actions { position: static; padding-top: 0; margin: 6px 0 0; }
+}
+@media (min-width: 921px) and (max-height: 845px) {
+  .native aside { padding-block: 20px 16px; }
+  .native nav { margin-top: 22px; gap: 4px; }
+  .native nav button { padding-block: 10px; }
+}
+@media (min-width: 921px) and (max-height: 735px) {
+  .native nav { margin-top: 16px; gap: 2px; }
+  .native nav button { padding-block: 7px; }
+}

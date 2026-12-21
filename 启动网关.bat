@@ -1,10 +1,13 @@
 @echo off
-chcp 65001 >nul
+setlocal
 cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
-  echo 请先双击 安装依赖.bat
+if exist ".\DeskPier.exe" (
+  start "" ".\DeskPier.exe"
+  exit /b
+)
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%~dp0tools\start-native.ps1" -BuildOnly
+if errorlevel 1 (
   pause
   exit /b 1
 )
-".venv\Scripts\python.exe" -X utf8 -m gateway.control open
-if errorlevel 1 pause
+start "" ".\DeskPier.exe"

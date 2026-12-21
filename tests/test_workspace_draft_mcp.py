@@ -261,6 +261,28 @@ class DraftMcpTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             await self.api('approve', request_id=stale, confirm=review['confirm'], status=409)
             check.assert_called_once_with()
 
+    async def test_approved_tool_check_runs_fixed_probe_and_shares_only_booleans(self):
+        from gateway.workspace import toolcheck
+
+        tools = ['read_text', 'request_tool_check']
+        _, url, _ = await self.issue(mode='standard', tools=tools)
+        binaries = temporary(self)
+        marker = binaries / 'executed.txt'
+        (binaries / 'npm.cmd').write_text(f'@echo off\r\necho executed>"{marker}"\r\n', 'utf8')
+        (binaries / 'python.exe').write_text('never run', 'utf8')
+        key = (await self.call_at(url, 'request_tool_check'))['request_id']
+        review = await self.api('review', request_id=key)
+        self.assertEqual(review['diff'], toolcheck.preview())
+        with patch.dict(os.environ, {'PATH': str(binaries)}):
+            await self.api('approve', request_id=key, confirm=review['confirm'])
+        status = await self.call_at(url, 'request_status', request_id=key)
+        self.assertEqual(status, {'status': 'completed', 'tools': {
+            'python': True, 'node': False, 'npm': True, 'git': False, 'pwsh': False, 'uv': False,
+        }})
+        self.assertTrue(all(type(value) is bool for value in status['tools'].values()))
+        self.assertFalse(marker.exists())
+        self.assertNotIn(str(binaries), str(self.hub.events))
+
     async def test_external_log_directory_is_link_scoped_and_revocable(self):
         external = temporary(self)
         (external / 'app.log').write_bytes(b'ERROR in worker\n')

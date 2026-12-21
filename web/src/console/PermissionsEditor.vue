@@ -6,6 +6,7 @@ import css from './console.css?inline'
 
 const props = defineProps<{
   serviceId: string
+  native?: boolean
   title: string
   snapshot: NonNullable<Overview['rows'][number]['permissions']>
   running: boolean
@@ -79,7 +80,7 @@ function confirm() {
           <p v-if="pending.removed.length"><strong>关闭 {{ pending.removed.length }} 项：</strong>{{ pending.removed.join('、') }}</p>
         </div>
         <p v-if="pending.added.length">工具可能读写文件或修改账号数据。请只启用你信任的工具。</p>
-        <p v-if="snapshot.published" class="text-amber-900">保存后会撤销当前公网授权和临时连接。共享此服务的工作区和全局入口也会断开公网，未应用的草稿将丢失。</p>
+        <p v-if="snapshot.published" class="text-amber-900">{{ native ? '修改工具权限会暂停关联的固定地址，请在核对权限后重新启用。' : '保存后会撤销当前公网授权和临时连接。共享此服务的工作区和全局入口也会断开公网，未应用的草稿将丢失。' }}</p>
       </div>
       <div class="mt-5 flex justify-end gap-2">
         <button class="cursor-pointer rounded-lg border border-slate-200 px-4 py-2 hover:bg-slate-50" @click="discard">取消</button>

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 from hmac import compare_digest
 from pathlib import Path
 from time import monotonic
@@ -20,6 +21,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
 from .config import ADMIN, LOCAL, LOOPBACK, UserError, unique_fields
+from .course_link import capability_digest
 from .runtime import SERVER_VERSION, caller, transport_receive
 from .workspace import add_folder, inspect_folder
 from .workspace.desktop import pick_directory
@@ -48,6 +50,21 @@ def bearer(request):
     return ""
 
 
+def mcp_bearer(request, backend, public):
+    """Resolve only the selected listener's live key. Backend.check still authorizes every use."""
+    fingerprint = request.scope.get('extensions', {}).pop('deskpier.bearer', None)
+    if fingerprint is None:
+        return bearer(request)
+    if not backend:
+        return ''
+    if public:
+        access = backend.grant and backend.grant.access
+        keys = (access and access.token,)
+    else:
+        keys = (backend.local_token, backend.workspace and backend.workspace.access.key)
+    return next((key for key in keys if key and compare_digest(capability_digest(key), fingerprint)), '')
+
+
 def local_request(request, port):
     host = f"{LOOPBACK}:{port}"
     return (
@@ -72,9 +89,13 @@ class Panel:
             raise UserError("请先启动服务。")
         url = f"http://{LOOPBACK}:{self.local}/mcp/{backend.sid}"
         headers = {"Authorization": "Bearer " + backend.local_token}
+        # This probe is HTTP on a fixed loopback address. Don't synchronously
+        # read the system CA bundle on every click. TLS still requires a valid
+        # certificate and has no trusted roots on this dedicated client.
+        loopback_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         try:
             async with (
-                httpx.AsyncClient(headers=headers, trust_env=False, timeout=6) as client,
+                httpx.AsyncClient(headers=headers, trust_env=False, timeout=6, verify=loopback_tls) as client,
                 streamable_http_client(url, http_client=client) as streams,
                 ClientSession(*streams[:2]) as session,
             ):
@@ -368,6 +389,20 @@ def discovery_kind(path):
     return "子路径"
 
 
+def link_candidate(scope):
+    # Private transport metadata, never supplied by HTTP headers. Consume it
+    # here so neither a URL credential nor its digest reaches the SDK.
+    binding = scope.get('extensions', {}).pop('deskpier.capability', None)
+    if scope.get('query_string'):
+        return None
+    if binding is not None:
+        return binding if scope['path'] == '/session/' else None
+    match = re.fullmatch(r'/([a-z][a-z0-9-]{0,31})/([a-zA-Z0-9_-]{43})', scope['path'])
+    if match:
+        return match[1], capability_digest(match[2])
+    return None
+
+
 class Transport:
     def __init__(self, hub, public=False, port=LOCAL):
         self.hub, self.public, self.port = hub, public, port
@@ -376,22 +411,19 @@ class Transport:
     async def temporary_session(self, request, scope, receive, send):
         # Only an exact, unexpired 256-bit URL capability can access this route.
         # Never log the path or allow a session credential on an OAuth endpoint.
-        match = re.fullmatch(r"/session/([a-zA-Z0-9_-]{43})", scope["path"])
-        if match and not scope.get("query_string"):
-            for b in self.hub.backends.values():
-                link = b.grant and b.grant.session_link
-                if link and link.matches(match[1]) and b.check(True, link, discovery=True):
-                    break
+        link = route = None
+        if binding := link_candidate(scope):
+            slug, fingerprint = binding
+            if slug == 'session':
+                for b in self.hub.backends.values():
+                    candidate = b.grant and b.grant.session_link
+                    if (candidate and compare_digest(candidate.digest, fingerprint)
+                            and b.check(True, candidate, discovery=True)):
+                        link = candidate
+                        break
             else:
-                match = None
-        else:
-            match = None
-        route = None
-        if not match and not scope.get('query_string'):
-            named = re.fullmatch(r'/([a-z][a-z0-9-]{0,31})/([a-zA-Z0-9_-]{43})', scope['path'])
-            if named:
-                route = self.hub.addresses.lookup(*named.groups())
-        if match and not link.active:
+                route = self.hub.addresses.lookup_digest(slug, fingerprint)
+        if link and not link.active:
             receive, probe_label = passive_probe(request, receive)
             original_send = send
             logged = False
@@ -418,7 +450,7 @@ class Transport:
                 await original_send(message)
 
             send = observed_send
-        if not match and not route:
+        if not link and not route:
             response = Response(status_code=404, headers=HEADERS)
         elif "authorization" in request.headers or request.headers.getlist("origin") not in (
             [],
@@ -542,7 +574,7 @@ class Transport:
             b = next((b for b in self.hub.backends.values() if b.public_id == match[1] and not b.fixed_link), None)
         else:
             b = match and self.hub.backends.get(match[1])
-        token = bearer(request)
+        token = mcp_bearer(request, b, self.public)
         if not b or (self.public and not b.grant):
             response = Response(status_code=404)
         elif self.public and request.headers.get("origin") not in (

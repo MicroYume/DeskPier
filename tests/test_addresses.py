@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from gateway.config import Store
+from gateway.config import ROOT, Store
 from gateway.runtime import Hub
 from gateway.server import bind, serve
 from gateway.tunnel import Tunnel
@@ -92,6 +92,28 @@ class Addresses(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.snapshot())['items'][0]['phase'], 'changed')
         await self.commit('resume', item)
         self.assertIn('search_text', [t['name'] for t in await self.list_at(a)])
+
+    async def test_stdio_engine_restart_preserves_approved_manifest(self):
+        # In the Go suite this also covers Python -> Go -> Python, with the
+        # exact same approved address and no automatic re-approval.
+        backend = self.hub.backends['demo']
+        spec = backend.spec
+        spec.command, spec.cwd, spec.adapter = '{python}', str(self.root), 'standard'
+        spec.args = ['-I', '-B', str(ROOT / 'tests/fixtures/stdio_probe.py')]
+        spec.env, spec.allowed_tools = {'MODE': 'annotated'}, ['echo']
+        with patch.dict(os.environ, DESKPIER_MCP_ENGINE='python'):
+            await self.api('start', sid='demo')
+        _, url = await self.create('compatible', workspaces=[], services=['demo'], policy='auto')
+        approved = await self.list_at(url)
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(approved[0]['x-extension'], 'v1')
+        for engine in (os.getenv('DESKPIER_MCP_ENGINE', 'python'), 'python'):
+            with patch.dict(os.environ, DESKPIER_MCP_ENGINE=engine):
+                await self.api('restart', sid='demo')
+            self.assertEqual(backend.info()['mcp_engine'], engine)
+            self.assertEqual(await self.list_at(url), approved)
+            result = await self.rpc('tools/call', {'name': approved[0]['name'], 'arguments': {}}, url=url)
+            self.assertEqual(result['content'][0]['text'], '答复')
 
     async def test_only_selected_mcp_and_skills(self):
         await self.api('start', sid='demo')
@@ -536,8 +558,7 @@ class Addresses(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
             await cold.backends[self.sid].start()
             await cold.addresses.restore()
             self.assertNotIn(uid, cold.addresses.active)
-            await cold.backends['demo'].start()
-            await cold.addresses.restore()
+            await cold.backends['demo'].action('start', {})
             restored = cold.addresses.lookup(record['slug'], record['key'])
             self.assertIsNotNone(restored)
             self.assertEqual(len(restored.item.bindings), 2)

@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -189,7 +190,16 @@ def check_tools():
         raise UserError(ERROR)
     try:
         with ExitStack() as stack:
-            candidates = _candidates(stack)
+            env = _environment(_candidates(stack))
+            if os.environ.get("DESKPIER_MCP_ENGINE") == "go":
+                from . import go_job
+
+                # Keep all path handles pinned until the job has exited. The
+                # capture is private to this parser, never a shell result.
+                result = go_job.run(SYSTEM32, threading.Event(), _command(), env, TIMEOUT, True)
+                if result["status"] != "completed" or result["exit_code"] != 0 or result["truncated"]:
+                    raise ValueError("Tool check failed")
+                return _parse(result["output"])
             completed = subprocess.run(
                 _command(),
                 stdin=subprocess.DEVNULL,
@@ -198,7 +208,7 @@ def check_tools():
                 errors="replace",
                 timeout=TIMEOUT,
                 cwd=str(SYSTEM32),
-                env=_environment(candidates),
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=False,
                 shell=False,
@@ -206,5 +216,5 @@ def check_tools():
             if completed.returncode != 0:
                 raise ValueError("Tool check failed")
             return _parse(completed.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, RuntimeError, subprocess.SubprocessError, UserError, ValueError):
         raise UserError(ERROR) from None

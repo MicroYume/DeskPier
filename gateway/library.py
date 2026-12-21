@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from .config import Service, UserError
 from .skills import make_skill, skill_tools
+from .skill_discovery import LocalImports
+from .skill_packages import has_python, is_package
 
 
 def alias(public_id, name):
@@ -39,6 +41,7 @@ def remove_key(config, key):
 class Library:
     def __init__(self, hub):
         self.hub = hub
+        self.imports = LocalImports()
         self.revision = secrets.randbits(48)
 
     @property
@@ -77,7 +80,8 @@ class Library:
                     raise UserError("扩展工具名称冲突，请调整公网标识。")
                 description = f"[{src.public_id}] {tool.description or ''}"
                 routes[key] = Route(tool.model_copy(update={"name": key, "description": description}), src, name)
-        for tool in skill_tools(self.skills(b)):
+        shell = b.workspace and "request_shell" in b.spec.allowed_tools and "request_shell" in b.tools
+        for tool in skill_tools(self.skills(b), shell=shell):
             routes[tool.name] = Route(tool)
         return routes
 
@@ -93,12 +97,14 @@ class Library:
                  "enabled": "mcp:" + b.sid in config.enabled}
                 for b in backends if ordinary(b)
             ],
-            "skills": [{"name": name, "description": v["description"], "enabled": "skill:" + name in config.enabled}
+            "skills": [{"name": name, "description": v["description"], "enabled": "skill:" + name in config.enabled,
+                        **({"package": True, "python": has_python(v)} if is_package(v) else {})}
                        for name, v in config.skills.items()],
             "overrides": {sid: dict(values) for sid, values in config.overrides.items()},
         }
 
     def changed(self, affected):
+        self.imports.clear()
         self.revision += 1
         released = False
         for b in affected:
@@ -139,10 +145,16 @@ class Library:
             b = self.hub.register(sid)
             await b.action("start", {})
             return {"id": sid}
+        if op == "scan-local":
+            return await self.imports.run(data, self)
+        if op == "import-local":
+            packages = await self.imports.run(data, self)
         old = self.settings
         config = old.model_copy(deep=True)
         key = data.get("key")
-        if op == "import" and fields == {"text"}:
+        if op == "import-local":
+            config.skills.update(packages)
+        elif op == "import" and fields == {"text"}:
             skill = make_skill(data["text"])
             if skill["name"] in config.skills:
                 raise UserError("Skill 已存在，请先删除旧版再导入。")
@@ -193,5 +205,9 @@ class Library:
             raise
         self.hub.fixed.revoke_auto(affected)
         self.changed(affected)
+        if op == "remove" or (op == "set" and key.startswith("skill:")):
+            for b in self.hub.backends.values():
+                if b.workspace:
+                    b.workspace.prune()
         self.hub.log("gateway", "已更新扩展库")
         return {}

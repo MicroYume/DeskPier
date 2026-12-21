@@ -615,7 +615,7 @@ journal.commit_draft({
                     await asyncio.wait_for(entered.wait(), 2)
                     if scenario == "permission":
                         await asyncio.wait_for(self.api(
-                            "tools", allowed=["read_text", "write_text", "edit_text"]
+                            "tools", allowed=["read_text"]  # Actually revoke both writes while queued.
                         ), 2)
                     else:
                         self.backend.grant.workspace_link.expires = 0

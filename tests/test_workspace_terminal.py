@@ -155,6 +155,8 @@ class TerminalTests(WorkspaceRpc, unittest.IsolatedAsyncioTestCase):
         await self.local_call(token, status=401)
         token = await self.full()
         await self.api('tools', allowed=[SHELL])
+        self.assertTrue(await self.local_call(token))  # No change, including implicit request_status.
+        await self.api('tools', allowed=[SHELL, 'read_text'])
         await self.local_call(token, status=401)
         token = await self.full()
         await self.local_call(token, SHELL, command='Start-Sleep 30')

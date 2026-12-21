@@ -18,6 +18,8 @@ class RunningJob:
         self.public = item['public']
         self.token = item['token']
         self.command = item['change'].get('command')
+        self.invocation = item.get('invocation')
+        self.python = self.invocation is not None
         self.share_output = share_output
         self.outcome = outcome
         self.started = int(time())
@@ -27,15 +29,18 @@ class RunningJob:
 
     def info(self):
         return {'id': self.key, 'public': self.public, 'started': self.started, 'timeout': self.timeout,
-                'stopping': self.cancel.is_set(),
+                'stopping': self.cancel.is_set(), **({'python': True} if self.python else {}),
                 **{k: v for k, v in self.outcome.items() if k in ('status', 'exit_code')}}
 
     def check(self):
-        if not self.workspace.backend.check(self.public, self.token):
+        if (not self.workspace.backend.check(self.public, self.token)
+                or self.invocation and not self.invocation.grant.valid(self.workspace.backend, self.token)):
             self.cancel.set()
 
     def run(self):
         with self.workspace.journal.tree() as tree:
+            if self.invocation:
+                return self.invocation.run(tree.root, self.cancel, self.share_output, self.timeout)
             if self.command is not None:
                 return terminal.run_shell(tree.root, self.command, self.cancel,
                                           share_output=self.share_output, timeout=self.timeout)
@@ -81,7 +86,7 @@ class RunningJob:
             self.workspace.backend.log(f'{label}已结束 · {self.outcome["status"]}')
             if self.command is not None:
                 self.workspace.commands.finish(self.key, self.outcome)
-            self.command = None
+            self.invocation = self.command = None
             self.workspace.notify(self.key)
 
     async def stop(self, key):

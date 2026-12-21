@@ -136,7 +136,8 @@ const maintenanceActions = computed<ActionDef[]>(() => {
 
 const firstContact = computed(() => props.fixed.phase === 'waiting' && !can('fixed-approve'))
 const uncreatedSummary = computed(() =>
-  !can('fixed-create')
+  props.host.native ? '固定地址可跨重启复用。可在地址编辑器中选择工作区、MCP 服务和 Skill。'
+    : !can('fixed-create')
     ? '请先启动服务、启用需要的工具并检测 Tailscale。如果已开通其他公网连接，请先关闭该服务的公网访问。'
     : props.folder && props.controls.includes('disconnect')
     ? '可直接切换到固定连接。首次需在 Gemini 换一次地址，原临时地址会失效。'
@@ -177,7 +178,7 @@ const uncreatedSummary = computed(() =>
             :disabled="busy"
             @click="trigger(item.key)"
           >
-            {{ item.label }}
+            {{ host.native && item.key === 'fixed-copy' ? '复制公网 HTTPS' : item.label }}
           </button>
         </div>
       </div>
@@ -193,12 +194,13 @@ const uncreatedSummary = computed(() =>
             {{ firstContact ? '等待 Gemini 读取清单' : phaseLabels[fixed.phase] }}
           </span>
         </div>
-        <span class="dp-fixed-policy">策略：{{ policyLabels[fixed.policy] }}</span>
+        <span class="dp-fixed-policy">策略：{{ host.native && fixed.policy === 'auto' ? '自动恢复地址与常规权限' : policyLabels[fixed.policy] }}</span>
       </div>
 
       <p class="dp-fixed-hint">
         {{ firstContact ? '把固定地址填入 Gemini 的 MCP 服务器网址并保存应用。读取清单后，这里会显示「允许本次访问」。' : phaseHints[fixed.phase] }}
-        <template v-if="folder && fixed.phase !== 'error' && controls.includes('workspace-mode:full')">完整访问仅限当前连接，重启后点上方「完整访问」重新确认。</template>
+        <template v-if="host.native && folder">公网审核方式在固定地址中单独设置。</template>
+        <template v-else-if="folder && fixed.phase !== 'error' && controls.includes('workspace-mode:full')">完整访问仅限当前连接，重启后点上方「完整访问」重新确认。</template>
       </p>
 
       <div v-if="primaryActions.length || maintenanceActions.length" class="dp-fixed-controls">
@@ -215,7 +217,7 @@ const uncreatedSummary = computed(() =>
             :disabled="busy"
             @click="trigger(item.key)"
           >
-            {{ item.label }}
+            {{ host.native && item.key === 'fixed-copy' ? '复制公网 HTTPS' : item.label }}
           </button>
         </div>
 
@@ -229,7 +231,7 @@ const uncreatedSummary = computed(() =>
             :disabled="busy"
             @click="trigger(item.key)"
           >
-            {{ item.label }}
+            {{ host.native && item.key === 'fixed-copy' ? '复制公网 HTTPS' : item.label }}
           </button>
         </div>
       </div>

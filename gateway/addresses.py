@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from .address_record import Address
 from .address_route import AddressRoute, Stats, resources
 from .config import UserError, digest
+from .course_link import capability_digest
 from .fixed import permitted, retire_permit, write_permit
 from .library import ordinary
 from .workspace.storage import Tree
@@ -23,6 +24,7 @@ class Review:
     item: Address
     full: bool
     targets: tuple
+    enable: tuple
 
     def validate(self, hub):
         # Comparing just the tool list misses a permission change followed by
@@ -73,8 +75,12 @@ class Addresses:
                 raise UserError('短路径或密钥已经使用，请更换。')
 
     def lookup(self, slug, key):
+        return self.lookup_digest(slug, capability_digest(key))
+
+    def lookup_digest(self, slug, fingerprint):
         for route in self.active.values():
-            if route.item.slug == slug and hmac.compare_digest(route.item.key, key) and route.valid():
+            if (route.item.slug == slug and hmac.compare_digest(capability_digest(route.item.key), fingerprint)
+                    and route.valid()):
                 return route
         return None
 
@@ -198,7 +204,7 @@ class Addresses:
             self.revoke(list(updates.values()))
             self.persist(updates)
 
-    def persist(self, updates, *, shrinking=False):
+    def persist(self, updates, *, shrinking=False, enable=()):
         # Never undo an emergency revocation even on an unwritable configuration.
         store = self.hub.store
         old = dict(self.saved)
@@ -210,12 +216,14 @@ class Addresses:
                     del self.saved[uid]
                     continue
                 cipher = item.seal()
-                if item.policy == 'auto' and not item.paused:
-                    if not shrinking:
-                        for sid in (*item.workspaces, *item.services):
+                # Service startup is reviewed separately from permission to resume this address.
+                if item.policy == 'auto' and not shrinking:
+                    for sid in (*item.workspaces, *item.services):
+                        if sid in enable:
                             b = self.hub.backends[sid]
                             enabled.setdefault(b, b.spec.enabled)
                             b.spec.enabled = True
+                if item.policy == 'auto' and not item.paused:
                     marker = self.marker(uid)
                     previous = old.get(uid) if uid in old and permitted(marker) else None
                     write_permit(marker, cipher)
@@ -292,7 +300,7 @@ class Addresses:
                     raise UserError(STALE)
             route = AddressRoute(self, approved, ws, services, skills, full=full)
             if review:
-                self.persist({item.id: approved})
+                self.persist({item.id: approved}, enable=review.enable)
             else:
                 # Upgrade verified legacy manifests in memory, never rewrite on mere startup.
                 self.items[item.id] = approved
@@ -351,9 +359,15 @@ class Addresses:
                         for b in (self.hub.backends[k] for k in (*item.workspaces, *item.services)))
         offline = [dict(name=b.spec.title or b.sid, workspace=bool(b.workspace), tools=b.spec.allowed_tools)
                    for b, _, _, state in targets if state != 'running']
-        self.review = Review(ticket, monotonic() + 90, item, full, targets)
+        # Only newly auto-approved resources may opt into startup; existing choices survive later edits.
+        previous = set(old.resources()) if old else set()
+        enable = tuple(sid for kind, sid in item.resources()
+                       if kind != 'skills' and item.policy == 'auto'
+                       and (old is None or old.policy != 'auto' or (kind, sid) not in previous))
+        self.review = Review(ticket, monotonic() + 90, item, full, targets, enable)
         self.timer = asyncio.get_running_loop().call_later(90, self.clear_review)
         return dict(ticket=ticket, name=item.name, slug=item.slug, groups=groups, skills=list(skills),
+                    startup=[self.hub.backends[sid].spec.title or sid for sid in enable],
                     base=item.base, full=full, mode=item.mode, policy=item.policy, paused=item.paused, offline=offline)
 
     async def action(self, data):
@@ -377,7 +391,7 @@ class Addresses:
                 item = review.item
                 if item.paused:
                     self.verify(item, False)
-                    self.persist({item.id: item})
+                    self.persist({item.id: item}, enable=review.enable)
                 else:
                     await self.activate(item, review)
                 return {'id': item.id}

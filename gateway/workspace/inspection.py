@@ -59,6 +59,11 @@ def read_log(tree, args):
             raise UserError("读取期间文件发生变化，请从末尾重试。")
     if b"\0" in raw:
         raise UserError("仅支持 UTF-8 文本。")
+    if tree.scanner is not None:
+        page = tree.scanner.page(raw, base=base, end=end, size=size, query=query or "",
+                                 lines=args.get("lines", 60), context=args.get("context", 4))
+        if page is not None:
+            return page
     scanned = len(raw)
     partial = False
     if base:

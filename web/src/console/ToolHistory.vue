@@ -71,7 +71,7 @@ function clear() {
           <button class="link" :disabled="busy" @click="clear">确认清空</button>
         </template>
         <template v-else>
-          <span>本机仅保留最近 30 次，不记录参数值和返回正文。</span>
+          <span>{{ host.native ? '本机保留最近 50 次调用。命令原文可在操作记录中查看。' : '本机仅保留最近 30 次，不记录参数值和返回正文。' }}</span>
           <button v-if="host.clearCalls" class="link" :disabled="busy" @click="confirming = true">清空记录</button>
         </template>
       </div>

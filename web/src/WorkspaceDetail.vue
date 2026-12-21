@@ -32,6 +32,10 @@ const issueLabels: Record<Kind, string> = {
   service: '检查服务',
 }
 const toolLabels: Record<string, string> = {
+  write_file: '写入文件',
+  create_directory: '新建目录',
+  draft_batch: '批量草稿',
+  run_skill_script: '运行 Skill 脚本',
   write_text: '写入文件',
   edit_text: '替换文本',
   trash_file: '删除文件',
@@ -104,9 +108,10 @@ const recoveryText = computed(() => {
           {{ modeLabels[mode] }}<small v-if="workspace.mode === mode">当前</small><small v-else-if="mode === 'full'">需风险确认</small>
         </button>
       </div>
-      <p class="workspace-hint">{{ modeHint }}</p>
+      <p v-if="host.native" class="workspace-hint">此处控制本机连接，公网审核模式在固定地址中单独设置。完整访问可免审执行已启用的写入和终端工具，重启后需重新确认。</p>
+      <p v-else class="workspace-hint">{{ modeHint }}</p>
       <p v-if="workspace.fullAccess === 'link' && workspace.writeTools.some(t => t.enabled)" class="workspace-hint">当前连接可直接执行已开放的文件修改。内存草稿仍要手动应用。</p>
-      <p v-else-if="workspace.modes.includes('full') && workspace.mode !== 'full'" class="workspace-hint">
+      <p v-else-if="!host.native && workspace.modes.includes('full') && workspace.mode !== 'full'" class="workspace-hint">
         {{ service.remote === '已配对' ? '当前 OAuth 配对不支持完整访问。' : service.remote === '等待 Gemini' ? '等待 Gemini 读取工具清单。' : '完整访问需要在本机确认连接和风险。' }}
       </p>
       <p v-if="workspace.fullAccess === 'local'" class="workspace-hint">

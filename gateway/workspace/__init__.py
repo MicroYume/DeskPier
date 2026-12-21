@@ -458,10 +458,14 @@ class Workspace:
         if self.last_job and (not public_only or self.last_job["public"]):
             self.last_job = None
 
+    def authorized(self, item):
+        return (self.backend.check(item["public"], item["token"])
+                and (not item.get("skill") or item["skill"].valid(self.backend, item["token"])))
+
     def prune(self):
         self.access.expire()
         for key, item in list(self.results.items()):
-            if not self.backend.check(item["public"], item["token"]):
+            if not self.authorized(item):
                 self.drop_result(key)
         if self.job:
             self.job.check()
@@ -469,7 +473,8 @@ class Workspace:
             if not self.backend.check(bool(public), token):
                 del self.checkpoints[public]
         for key, item in list(self.pending.items()):
-            if time() >= item["expires"] or not self.backend.check(item["public"], item["token"]):
+            if time() >= item["expires"] or not self.authorized(item):
+                self.reviews.pop(key, None)
                 del self.pending[key]
                 self.notify(key)
         for key, (_, expiry) in list(self.reviews.items()):
@@ -515,6 +520,7 @@ class Workspace:
             "path": self.journal.spec.path,
             "pending": [
                 {**summary(item["change"]), "expires": item["expires"], "public": item["public"],
+                 **({"python": True} if item.get("skill") else {}),
                  **({"address": item["token"].route.item.name} if isinstance(item["token"], AddressLink) else {})}
                 for item in self.pending.values()
             ],
@@ -563,9 +569,9 @@ class Workspace:
         self.backend.log("本机已为当前连接授权额外日志目录只读")
         return {}
 
-    @staticmethod
-    def external_logs(folder, name, args):
+    def external_logs(self, folder, name, args):
         with Tree(folder.path, folder.identity) as tree:
+            tree.scanner = self.backend.hub.scanner
             if name == "find_files":
                 if args.get("kind", "log") != "log":
                     raise UserError("额外目录只允许查找日志。")
@@ -578,6 +584,7 @@ class Workspace:
 
     def prepare(self, name, args):
         with self.journal.tree() as tree:
+            tree.scanner = self.backend.hub.scanner
             if name == JOB:
                 tree.locate("tests", folder=True)
                 return record(name, {}, {})
@@ -833,10 +840,12 @@ class Workspace:
         self.results[key] = {
             "public": item["public"], "token": item["token"], "op": item["change"]["op"], "result": outcome,
         }
+        if item.get("skill"):
+            self.results[key]["skill"] = item["skill"]
         return outcome
 
     def start_shell(self, key, item, share_output, *, automatic=False):
-        if self.job or self.journal.recovery or not self.backend.check(item["public"], item["token"]):
+        if self.job or self.journal.recovery or not self.authorized(item):
             raise UserError("正在执行任务、等待恢复或权限已变化。")
         token = item["token"]
         full = self.access.elevated(item["public"], token)
@@ -857,7 +866,7 @@ class Workspace:
         self.backend.log("完整访问已启动命令" if automatic and full else "自动审核已启动命令" if automatic else "已逐次批准终端命令")
         return {"request_id": key, **outcome}
 
-    async def call(self, name, args, public, token):
+    async def call(self, name, args, public, token, *, invocation=None):
         if (name in REQUESTS or name in ("draft_batch", JOB, SHELL)) and self.journal.recovery:
             raise UserError("上次修改未完成，请先在本机处理恢复，再提交新的修改。")
         if (
@@ -978,12 +987,13 @@ class Workspace:
         continuous = isinstance(token, WorkspaceLink) and token.continuous
         full = self.access.elevated(public, token)
         auto = continuous and self.access.policy(token)[0] == "auto"
-        if name == SHELL and (full or (auto and args["command"] in AUTO_QUERIES)):
+        script = {"invocation": invocation, "skill": invocation.grant} if invocation else {}
+        if name == SHELL and (full or (auto and not script and args["command"] in AUTO_QUERIES)):
             if self.backend.change.locked() or any(i["change"]["op"] == SHELL for i in self.pending.values()):
                 raise UserError("已有命令等待批准或本机正在处理其他操作。")
             change = {**record(SHELL, {}, {}), "command": args["command"]}
             key = change["id"]
-            started = self.start_shell(key, {"public": public, "token": token, "change": change}, True, automatic=True)
+            started = self.start_shell(key, {"public": public, "token": token, "change": change, **script}, True, automatic=True)
             return ApprovalWait(key) if continuous else result(started)
         if name == CHECK and (auto or full):
             session = self.access.policy(token)[1]
@@ -1035,7 +1045,9 @@ class Workspace:
             deadline = token.expires if isinstance(token, WorkspaceLink) else self.backend.grant.access.expires_at
             if deadline is not None:
                 expires = min(expires, deadline)
-        self.pending[key] = {"change": data, "public": public, "token": token, "expires": expires}
+        if invocation and not invocation.grant.valid(self.backend, token):
+            raise UserError("Skill 授权已变化。")
+        self.pending[key] = {"change": data, "public": public, "token": token, "expires": expires, **script}
         clock = datetime.fromtimestamp(expires).strftime("%H:%M:%S")
         self.backend.log("收到工作区申请，等待本机审批")
         if isinstance(token, WorkspaceLink) and token.continuous:
@@ -1089,6 +1101,9 @@ class Workspace:
             else:
                 preview = await asyncio.to_thread(diff, change["before"], change["after"])
             result = {**summary(change), "confirm": ticket, "diff": preview}
+            if shell and item.get("invocation"):
+                invocation = item["invocation"]
+                result["python"] = invocation.package.files[invocation.script].decode("utf8")
             if change["op"] in GROUP_OPS:
                 result["files"] = [
                     {

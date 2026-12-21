@@ -10,6 +10,9 @@ from mcp import types
 from .config import UserError
 
 
+READ = "read_skill_file"
+RUN = "run_skill_script"
+SKILL_READ_TOOLS = frozenset(("list_skills", "read_skill", READ))
 LIMIT = 48 * 1024
 NAME = re.compile(r"[a-z0-9-]{1,64}")
 INVALID = "Skill 导入无效，请检查 SKILL.md。"
@@ -74,7 +77,7 @@ def _block(lines, style):
     return value.strip()
 
 
-def _parse(text):
+def _parse(text, *, package=False):
     if not isinstance(text, str):
         raise ValueError("not text")
     if len(text.encode("utf-8")) > LIMIT or "\x00" in text:
@@ -100,10 +103,20 @@ def _parse(text):
         if not line.strip():
             index += 1
             continue
+        if package and line.lstrip().startswith("#"):
+            index += 1
+            continue
         if line.startswith((" ", "\t")) or ":" not in line:
             raise ValueError("invalid frontmatter line")
         key, value = line.split(":", 1)
         key = key.strip()
+        if package and key not in ("name", "description") and re.fullmatch(r"[a-zA-Z][\w-]*", key):
+            # Ignore other frontmatter (including nested metadata); it grants no permissions.
+            index += 1
+            while index < len(frontmatter) and (not frontmatter[index].strip()
+                                                  or frontmatter[index].startswith((" ", "\t"))):
+                index += 1
+            continue
         if key not in ("name", "description") or key in values:
             raise ValueError("unsupported or duplicate metadata")
         value = value.strip()
@@ -170,6 +183,9 @@ def read_skill(record: dict) -> str:
         raise UserError(DAMAGED) from None
     if os.name != "nt":
         raise UserError(DAMAGED)
+    from .skill_packages import is_package, unpack
+    if is_package(record):
+        return unpack(record).files["SKILL.md"].decode("utf8")
     import pywintypes
     import win32crypt
 
@@ -198,7 +214,8 @@ def _authorized(records, key):
     return record, description
 
 
-def skill_tools(records: dict[str, dict]) -> list[types.Tool]:
+def skill_tools(records: dict[str, dict], *, shell=False) -> list[types.Tool]:
+    from .skill_packages import package_tools
     if type(records) is not dict:
         raise UserError(REQUEST)
     if not records:
@@ -219,10 +236,11 @@ def skill_tools(records: dict[str, dict]) -> list[types.Tool]:
                 "additionalProperties": False,
             },
         ),
-    ]
+    ] + package_tools(records, shell)
 
 
 def skill_call(records: dict[str, dict], name: str, arguments: dict) -> types.CallToolResult:
+    from .skill_packages import is_package, read_file, unpack
     if type(arguments) is not dict or type(name) is not str:
         raise UserError(REQUEST)
     if name == "list_skills":
@@ -233,9 +251,14 @@ def skill_call(records: dict[str, dict], name: str, arguments: dict) -> types.Ca
         skills = []
         for key in records:
             record, description = _authorized(records, key)
-            skills.append({"name": record["name"], "description": description})
+            extra = unpack(record).index() if is_package(record) else {}
+            skills.append({"name": record["name"], "description": description, **extra})
         skills.sort(key=lambda item: item["name"])
         text = json.dumps({"skills": skills}, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+    if name == READ and set(arguments) == {"name", "path"}:
+        record, _ = _authorized(records, arguments["name"])
+        text = read_file(record, arguments["path"])
         return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
     if name != "read_skill" or set(arguments) != {"name"}:
         raise UserError(REQUEST)

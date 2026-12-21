@@ -1,4 +1,6 @@
-# DeskPier 1.8.0 · Web 控制台
+# DeskPier · Web 控制台
+
+Go 原生版和 Python 兼容版共用 Vue 组件。`npm run build` 会把 `web/build/overview.js` 同步到 `core/internal/native/ui/overview.js`。更新界面后需重新编译原生 EXE。下文离线演示采用 1.8.0 兼容版数据。
 
 **想先试界面？** 如果已有 `build/overview.js`，直接在浏览器打开 [离线预览](preview.html)。不需要启动网关。右上角的「模拟数据」用来切换场景，刷新页面即可复原。演示只改页面内的虚构数据，不连接网关或外网，也不会读写你的工作区。
 

@@ -26,6 +26,7 @@ CODE = (
 TASK = (sys.executable, "-I", "-B", "-c", CODE)
 ERROR = "无法完成项目测试。"
 POLL = 0.05
+OUTPUT_LIMIT = 32 * 1024
 
 
 def command_preview():
@@ -76,6 +77,14 @@ def run_process(root, cancel, argv, env, timeout, output=None):
         raise UserError(ERROR)
     if cancel.is_set():
         return {"status": "cancelled"}
+
+    if os.environ.get('DESKPIER_MCP_ENGINE') == 'go':
+        # A broken pipe can mean the command already ran. Never replay on Python.
+        try:
+            from . import go_job
+            return go_job.run(root, cancel, argv, env, timeout, output is not None)
+        except Exception:
+            raise UserError(ERROR) from None
 
     job = None
     process = None

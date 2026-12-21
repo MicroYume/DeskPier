@@ -45,3 +45,8 @@ Thumbs.db
 /协作记录/
 /项目交接.md
 /从零开始.md
+
+# Standalone Windows gateway settings (also when the executable is moved)
+.deskpier-native/
+/DeskPier.exe
+*.dpapi

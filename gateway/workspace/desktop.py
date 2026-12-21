@@ -1,12 +1,12 @@
 """Native picker for the local admin panel and one fixed, explicitly approved test task."""
 
 import ctypes
-import os
-import subprocess
 import sys
+import threading
 from ctypes import wintypes
 
 from ..config import UserError
+from . import testjob
 
 
 def pick_directory():
@@ -54,45 +54,7 @@ TASK = [sys.executable, "-I", "-m", "unittest", "discover", "-s", "tests"]
 
 def run_tests(root):
     """Run trusted Python projects only. A job bounds lifetime, it is not a sandbox."""
-    import win32event
-    import win32job
-    import win32process
-
-    job = win32job.CreateJobObject(None, "")
-    try:
-        kind = win32job.JobObjectExtendedLimitInformation
-        info = win32job.QueryInformationJobObject(job, kind)
-        info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        win32job.SetInformationJobObject(job, kind, info)
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper() in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC")
-        }
-        env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32")
-        proc, thread, _, _ = win32process.CreateProcess(
-            TASK[0],
-            subprocess.list2cmdline(TASK),
-            None,
-            None,
-            False,
-            subprocess.CREATE_NO_WINDOW | win32process.CREATE_SUSPENDED,
-            env,
-            str(root),
-            win32process.STARTUPINFO(),
-        )
-        try:
-            try:
-                win32job.AssignProcessToJobObject(job, proc)
-            except Exception:
-                win32process.TerminateProcess(proc, 1)
-                raise
-            win32process.ResumeThread(thread)
-            if win32event.WaitForSingleObject(proc, 30000) != win32event.WAIT_OBJECT_0:
-                raise UserError("测试超过 30 秒，已停止。")
-            return win32process.GetExitCodeProcess(proc)
-        finally:
-            thread.Close()
-            proc.Close()
-    finally:
-        job.Close()
+    result = testjob.run_process(root, threading.Event(), TASK, testjob._environment(), 30)
+    if result['status'] == 'timed_out':
+        raise UserError("测试超过 30 秒，已停止。")
+    return result['exit_code']

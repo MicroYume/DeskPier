@@ -41,6 +41,8 @@ interface Backend {
   state: 'running' | 'starting' | 'stopping' | 'stopped' | 'error'
   public: boolean
   linked: boolean
+  skill?: boolean
+  draftCount?: number
   workspace?: {
     pending: { public?: boolean; address?: string; expires?: number }[]
     recovery?: { active?: boolean; unreadable?: boolean; count?: number }
@@ -84,6 +86,8 @@ interface WorkspaceProjection {
 
 export interface GatewayState {
   addresses?: AddressSnapshot
+  localAddressesOnly?: boolean
+  managedBase?: boolean
   library?: LibrarySnapshot
   version: string
   base: string | null
@@ -213,7 +217,7 @@ function projectAddresses(raw?: AddressSnapshot): AddressSnapshot | null {
     items: raw.items.map(({ id, name, slug, tail, workspaces, services, skills, unavailable, mode, remember, policy, phase,
       full, count, success, last, elapsed, top }) => ({
       id, name, slug, tail: tail.slice(-4), workspaces: [...workspaces], services: [...services], skills: [...skills],
-      unavailable: [...workspaces, ...services].filter(sid => unavailable?.includes(sid)),
+      unavailable: [...workspaces, ...services, ...skills].filter(sid => unavailable?.includes(sid)),
       mode, remember, policy, phase, full, count, success, last, elapsed, top: [...top],
     })),
   }
@@ -221,12 +225,17 @@ function projectAddresses(raw?: AddressSnapshot): AddressSnapshot | null {
 
 export function project(state: GatewayState, now = Date.now() / 1000) {
   const addresses = projectAddresses(state.addresses)
+  const waitingForTunnel = state.managedBase === true && (state.tunnel?.mode !== 'managed' || !!state.tunnel.error)
+  const routeStatus = state.localAddressesOnly ? '仅本机地址' : waitingForTunnel
+    ? (state.tunnel?.mode === 'starting' ? '转发启动中' : '等待转发')
+    : state.managedBase === false ? '自定义转发' : ''
   const rows = state.servers.map(s => {
-    const attached = addresses?.items.filter(a => a.workspaces.includes(s.id) || a.services.includes(s.id)) ?? []
+    const attached = addresses?.items.filter(a => a.workspaces.includes(s.id) || a.services.includes(s.id) || (s.skill && a.skills.includes(s.id))) ?? []
     const viaAddress = s.state === 'running' && attached.some(a => a.phase === 'active' && !a.unavailable?.includes(s.id))
     const ws = s.workspace
     const fixed = projectFixed(s.fixed)
     const link = connection(s, now, fixed)
+    if (ws && s.draftCount && Number.isSafeInteger(s.draftCount)) link.changedFiles = s.draftCount
     const pendingItems = ws?.pending.filter(item =>
       (item.expires == null || item.expires > now) && (!item.public || !!item.address || (s.public && !link.expired))) ?? []
     const pending = pendingItems.length
@@ -286,9 +295,9 @@ export function project(state: GatewayState, now = Date.now() / 1000) {
         ? ws.full_access_target : null,
     } : null
     return {
-      id: s.id, title: s.title, state: s.state, status: states[s.state], action, issues, tools,
-      aggregate: !!s.aggregate, total: available.size, remote: viaAddress && !s.public ? '固定地址已连接' : link.remote,
-      attached: attached.map(a => a.name), authorized: viaAddress || !!link.authorized,
+      id: s.id, title: s.title, skill: !!s.skill, state: s.state, status: states[s.state], action, issues, tools,
+      aggregate: !!s.aggregate, total: available.size, remote: viaAddress && !s.public ? (routeStatus || '固定地址已连接') : link.remote,
+      attached: attached.map(a => a.name), authorized: (viaAddress && !state.localAddressesOnly && !waitingForTunnel) || !!link.authorized,
       expires: link.expires, linkTools: link.linkTools, fixed, fixedLink: link.fixedLink,
       workspace, permissions, calls,
       folder: !!ws, school: s.adapter === 'xuexitong', review: ws && reviews[ws.review_mode],
@@ -304,13 +313,14 @@ export function project(state: GatewayState, now = Date.now() / 1000) {
   const library: LibrarySnapshot | null = lib ? {
     revision: lib.revision, gateway: lib.gateway,
     services: lib.services.map(({ id, title, enabled, running, count }) => ({ id, title, enabled, running, count })),
-    skills: lib.skills.map(({ name, description, enabled }) => ({ name, description, enabled })),
+    skills: lib.skills.map(s => ({ name: s.name, description: s.description, enabled: s.enabled,
+      ...(s.package === true ? { package: true, python: s.python === true } : {}) })),
     overrides: Object.fromEntries(rows.filter(s => s.folder && Object.hasOwn(lib.overrides, s.id)).map(s =>
       [s.id, Object.fromEntries(Object.entries(lib.overrides[s.id]!).filter(([key, mode]) =>
         keys.has(key) && (mode === 'on' || mode === 'off')))])),
   } : null
   return {
-    addresses, library, rows, tunnel, forwarding, version: state.version,
+    addresses, library, rows, tunnel, forwarding, routeStatus, version: state.version,
     authorized: rows.filter(r => r.authorized).length,
     attention: rows.filter(r => r.issues.length > 0).length,
     logs: state.logs.map(l => ({ time: l.time, title: names.get(l.id) ?? '网关', event: l.event })),

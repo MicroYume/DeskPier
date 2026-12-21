@@ -147,16 +147,32 @@ def handle(path, *, read=False, optional=False, ancestor=False, live=False):
         h.Close()
 
 
-def load_text(item, limit=LIMIT):
+def _read_bytes(item, limit=LIMIT):
     if item[1] or item[2] > limit:
         raise UserError("只支持不超过 256 KiB 的 UTF-8 文本。")
     raw = win.ReadFile(item[0], limit + 1)[1]
     if len(raw) > limit or b"\x00" in raw:
         raise UserError("只支持 UTF-8 文本。")
+    return raw
+
+
+def load_text(item, limit=LIMIT):
+    raw = _read_bytes(item, limit)
     try:
         return raw.decode("utf-8")
     except UnicodeError:
         raise UserError("只支持 UTF-8 文本。") from None
+
+
+def _matches(raw, keyword):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return
+    for n, line in enumerate(text.splitlines(), 1):
+        at = line.casefold().find(keyword)
+        if at >= 0:
+            yield {"line": n, "text": line[max(at - 70, 0):at + 180]}
 
 
 def descriptor_identity(file):
@@ -168,6 +184,7 @@ class Tree:
     """A single operation. File contents and ignore rules never survive in a global cache."""
 
     def __init__(self, value, identity=None):
+        self.scanner = None
         self.root = root_path(value)
         self.identity = identity
         self.stack = ExitStack()
@@ -260,7 +277,8 @@ class Tree:
             return self.describe(self.root if rel == "." else self.locate(rel))
         base = self.locate(rel, folder=True)
         search = op == "search_text"
-        keyword = args.get("query", "").casefold()
+        query = args.get("query", "")
+        keyword = query.casefold()
         result = []
         folders = [base]
         count = total = 0
@@ -283,29 +301,28 @@ class Tree:
                                 data = self.describe(p)
                                 if not search:
                                     result.append(data)
-                                elif data["type"] == "directory":
+                                    continue
+                                if data["type"] == "directory":
                                     if len(p.relative_to(self.root).parts) <= 48:
                                         folders.append(p)
-                                elif data["bytes"] <= LIMIT:
-                                    with handle(p, read=True) as item:
-                                        total += item[2]
-                                        if total > 8 * 1024**2:
-                                            return {"items": result, "truncated": True}
-                                        text = load_text(item)
-                                    for n, line in enumerate(text.splitlines(), 1):
-                                        at = line.casefold().find(keyword)
-                                        if at >= 0:
-                                            result.append(
-                                                {
-                                                    "path": data["path"],
-                                                    "line": n,
-                                                    "text": line[max(at - 70, 0) : at + 180],
-                                                }
-                                            )
-                                            if len(result) >= 100:
-                                                return {"items": result, "truncated": True}
+                                    continue
+                                if data["bytes"] > LIMIT:
+                                    continue
+                                with handle(p, read=True) as item:
+                                    total += item[2]
+                                    if total > 8 * 1024**2:
+                                        return {"items": result, "truncated": True}
+                                    raw = _read_bytes(item)
                             except (UserError, OSError, pywintypes.error):
                                 continue
+                            # Keep scanner failures outside the file skip boundary.
+                            hits = self.scanner.search(raw, query, 100 - len(result)) if self.scanner else None
+                            if hits is None:
+                                hits = _matches(raw, keyword)
+                            for hit in hits:
+                                result.append({"path": data["path"], **hit})
+                                if len(result) >= 100:
+                                    return {"items": result, "truncated": True}
                 finally:
                     self.stack = saved
         return {"items": result, "truncated": False}
